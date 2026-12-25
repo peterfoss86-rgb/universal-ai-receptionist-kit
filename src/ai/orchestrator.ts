@@ -304,6 +304,18 @@ export interface BookingAttemptResult {
   nextAvailableStartIso?: string;
 }
 
+export interface RescheduleAttemptResult {
+  rescheduled: boolean;
+  needsChoice?: boolean;
+  label?: string;
+  serviceName?: string;
+  requestedDateUnavailable?: boolean;
+  requestedDateYmd?: string;
+  nextAvailableLabel?: string;
+  nextAvailableDateYmd?: string;
+  nextAvailableStartIso?: string;
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
@@ -430,9 +442,39 @@ export function extractTimeOfDayPreference(text: string): TimeOfDayPreference | 
     return { hour, period: hour >= 12 && hour < 18 ? "afternoon" : "morning" };
   }
 
+  const clockMatch = text.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+  if (clockMatch) {
+    const hour = Number(clockMatch[1]);
+    return { hour, period: hour >= 12 && hour < 18 ? "afternoon" : "morning" };
+  }
+
   if (/\bmorning\b/i.test(text)) return { period: "morning" };
   if (/\bafternoon\b/i.test(text)) return { period: "afternoon" };
   return undefined;
+}
+
+const OWNER_TRANSFER_REQUEST =
+  /\b(?:speak\s+to|talk\s+to|put\s+me\s+through\s+to|transfer\s+me|dave|owner|manager|human|person)\b/i;
+
+/** True when the caller explicitly asks to be put through to the owner or a human. */
+export function callerAskedToSpeakToOwner(utterance: string): boolean {
+  return OWNER_TRANSFER_REQUEST.test(utterance);
+}
+
+/** True for a clear goodbye / closing phrase that may end the call. */
+export function isGoodbyeOrClosingPhrase(utterance: string): boolean {
+  if (isPostBookingClosingPhrase(utterance)) return true;
+  const n = normaliseClosingText(utterance);
+  if (!n) return false;
+  return /\b(?:bye|goodbye|that'?s everything|thats everything|i'?m done|im done|i am done|no thanks)\b/.test(
+    n
+  );
+}
+
+export function isInCallChangeOfMind(utterance: string): boolean {
+  return /\b(?:change\s+of\s+(?:my\s+)?mind|another\s+time|different\s+(?:time|day|date|slot)|reschedule|move\s+it|move\s+(?:my\s+)?(?:booking|appointment)|change\s+(?:it|the\s+(?:time|date|booking|appointment|slot))|switch\s+(?:it|to)|instead)\b/i.test(
+    utterance
+  );
 }
 
 export function isExplicitCallbackRequest(utterance: string): boolean {
@@ -811,6 +853,12 @@ export class ConversationOrchestrator {
     if (preference?.hour !== undefined) {
       session.record.extractedFields.preferredHour = String(preference.hour);
     }
+    if (preference?.period || preference?.hour !== undefined) {
+      session.record.extractedFields.preferredTime =
+        preference.hour !== undefined
+          ? `${String(preference.hour).padStart(2, "0")}:00`
+          : preference.period ?? session.record.extractedFields.preferredTime;
+    }
   }
 
   private currentTimePreference(session: CallSession, utterance: string): TimeOfDayPreference | undefined {
@@ -1006,6 +1054,101 @@ export class ConversationOrchestrator {
         : "";
 
     return { booked: true, label: chosen.label, serviceName, priceText };
+  }
+
+  /**
+   * Moves an existing in-call booking to a new date/time. Never transfers or hangs up.
+   */
+  private async executeReschedule(
+    session: CallSession,
+    opts: { requestedDateYmd?: string; preferredTime?: string }
+  ): Promise<RescheduleAttemptResult> {
+    const bookingId = session.record.bookingId;
+    if (!bookingId) return { rescheduled: false };
+
+    const service =
+      this.matchService(session.record.serviceRequested ?? "") ?? this.config.services[0];
+    const duration = service?.durationMinutes ?? this.config.calendar.defaultSlotMinutes;
+    const serviceName = session.record.serviceRequested ?? service?.name ?? "Appointment";
+    const preference =
+      extractTimeOfDayPreference(opts.preferredTime ?? "") ??
+      this.currentTimePreference(session, opts.preferredTime ?? "");
+    const requestedDateYmd = opts.requestedDateYmd;
+
+    if (!requestedDateYmd && !preference) {
+      return { rescheduled: false, needsChoice: true };
+    }
+
+    const targetDate =
+      requestedDateYmd ??
+      session.record.extractedFields.preferredDate ??
+      addDaysYmd(ymdFromUtcDate(new Date()), 1);
+
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    if (slots.length === 0) {
+      const next = await this.findNextAvailableSlot(addDaysYmd(targetDate, 1), duration, preference, 7);
+      return {
+        rescheduled: false,
+        requestedDateUnavailable: true,
+        requestedDateYmd: targetDate,
+        nextAvailableLabel: next
+          ? `${formatSpokenDay(next.dateYmd)} at ${formatSpokenHour(next.slot.startIso)}`
+          : undefined,
+        nextAvailableDateYmd: next?.dateYmd,
+        nextAvailableStartIso: next?.slot.startIso,
+      };
+    }
+
+    const chosen = pickMatchingSlot(slots, preference) ?? slots[0];
+    const moved = await this.calendar.rescheduleBooking(bookingId, chosen.startIso, duration);
+    if (!moved.ok) return { rescheduled: false };
+
+    session.record.booked = true;
+    session.record.bookingId = moved.booking.bookingId;
+    session.record.category = "Booked";
+    session.record.extractedFields.preferredDate = targetDate;
+    if (opts.preferredTime) {
+      session.record.extractedFields.preferredTime = opts.preferredTime;
+    }
+
+    const confirmSms = await this.sms.sendBookingRescheduleConfirmation({
+      callerPhone: session.callerPhone,
+      slot: chosen.label,
+      address:
+        [session.record.extractedFields.address, session.record.postcode]
+          .filter(Boolean)
+          .join(", ") || "your address",
+      service: serviceName,
+    });
+    session.record.smsSentIds.push(confirmSms.id);
+
+    return {
+      rescheduled: true,
+      label: chosen.label,
+      serviceName: moved.booking.serviceName || serviceName,
+    };
+  }
+
+  private unavailableRescheduleSpokenText(
+    session: CallSession,
+    res: RescheduleAttemptResult,
+    preference?: TimeOfDayPreference
+  ): string {
+    const requested = res.requestedDateYmd ? formatSpokenDay(res.requestedDateYmd) : "that day";
+    const nextDay = res.nextAvailableDateYmd ? formatSpokenDay(res.nextAvailableDateYmd) : undefined;
+    const nextHour = res.nextAvailableStartIso ? formatSpokenHour(res.nextAvailableStartIso) : undefined;
+    const windowWord = preference?.period === "afternoon" ? "afternoon" : "morning";
+    const offer =
+      nextDay && nextHour
+        ? `the next ${windowWord} slot is ${nextDay} at ${nextHour}`
+        : nextDay
+          ? `the next available day is ${nextDay}`
+          : `${this.config.ownerName} can call you back`;
+    return this.avoidRepeatingPrompt(
+      session,
+      `We're closed on ${requested}, so I can't move it there. ${offer.charAt(0).toUpperCase()}${offer.slice(1)} — shall I move your booking to that?`,
+      `That date still has no slots. ${offer.charAt(0).toUpperCase()}${offer.slice(1)} — would you like me to move it?`
+    );
   }
 
   async handleCallerTurn(session: CallSession, utterance: string): Promise<TurnOutcome> {
@@ -1294,6 +1437,16 @@ export class ConversationOrchestrator {
         if (claudeResult.extractedFields.preferredDate) {
           session.record.extractedFields.preferredDate = claudeResult.extractedFields.preferredDate;
         }
+        if (claudeResult.extractedFields.preferredTime) {
+          session.record.extractedFields.preferredTime = claudeResult.extractedFields.preferredTime;
+          const claudeTimePref = extractTimeOfDayPreference(claudeResult.extractedFields.preferredTime);
+          if (claudeTimePref?.period) {
+            session.record.extractedFields.preferredWindow = claudeTimePref.period;
+          }
+          if (claudeTimePref?.hour !== undefined) {
+            session.record.extractedFields.preferredHour = String(claudeTimePref.hour);
+          }
+        }
         if (claudeResult.extractedFields.postcode && !session.record.postcode && this.config.postcodeRouting.enabled) {
           const pcCheck = checkPostcodeServiceArea(
             claudeResult.extractedFields.postcode,
@@ -1338,14 +1491,71 @@ export class ConversationOrchestrator {
         const hasPostcodeIfRequired =
           !this.config.postcodeRouting.enabled || Boolean(session.record.postcode);
         let claudeSpokenText = claudeResult.spokenText;
-        if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
-          const timePreference = this.currentTimePreference(session, utterance);
+        const requestedDateYmd =
+          claudeResult.extractedFields.preferredDate ??
+          this.extractRequestedDateYmd(utterance) ??
+          session.record.extractedFields.preferredDate;
+        const preferredTime =
+          claudeResult.extractedFields.preferredTime ??
+          session.record.extractedFields.preferredTime ??
+          session.record.extractedFields.preferredWindow;
+        const timePreference =
+          extractTimeOfDayPreference(preferredTime ?? "") ??
+          this.currentTimePreference(session, utterance);
+
+        const wantsInCallReschedule =
+          Boolean(session.record.booked) &&
+          (claudeResult.intent === "reschedule" ||
+            isInCallChangeOfMind(utterance) ||
+            (claudeResult.readyToBook &&
+              Boolean(
+                claudeResult.extractedFields.preferredDate ||
+                  claudeResult.extractedFields.preferredTime
+              )));
+
+        if (wantsInCallReschedule && hasPostcodeIfRequired) {
+          const canMoveNow =
+            claudeResult.readyToBook ||
+            Boolean(this.extractRequestedDateYmd(utterance) && extractTimeOfDayPreference(utterance)) ||
+            Boolean(
+              claudeResult.extractedFields.preferredDate &&
+                (claudeResult.extractedFields.preferredTime || extractTimeOfDayPreference(utterance))
+            );
+          if (canMoveNow) {
+            const rescheduleRes = await this.executeReschedule(session, {
+              requestedDateYmd,
+              preferredTime:
+                preferredTime ??
+                (timePreference?.period ??
+                  (timePreference?.hour !== undefined ? String(timePreference.hour) : undefined)),
+            });
+            if (rescheduleRes.rescheduled && rescheduleRes.label) {
+              session.lastAskedField = null;
+              claudeSpokenText = `No problem, I've moved your ${rescheduleRes.serviceName ?? "appointment"} to ${rescheduleRes.label}. I'll text you the updated confirmation now. Is there anything else I can help with?`;
+            } else if (rescheduleRes.requestedDateUnavailable) {
+              if (rescheduleRes.nextAvailableDateYmd) {
+                session.record.extractedFields.offeredDateYmd = rescheduleRes.nextAvailableDateYmd;
+              }
+              session.lastAskedField = "slot";
+              claudeSpokenText = this.unavailableRescheduleSpokenText(
+                session,
+                rescheduleRes,
+                timePreference
+              );
+            } else if (rescheduleRes.needsChoice) {
+              session.lastAskedField = "slot";
+              claudeSpokenText =
+                "Of course — which day and time would you prefer instead? I can check the next few days for you.";
+            }
+          } else {
+            session.lastAskedField = "slot";
+            claudeSpokenText =
+              "Of course — which day and time would you prefer instead? I can check the next few days for you.";
+          }
+        } else if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
           const bookRes = await this.executeBooking(session, {
             matchedService: matchedService ?? this.matchService(session.record.serviceRequested ?? ""),
-            requestedDateYmd:
-              claudeResult.extractedFields.preferredDate ??
-              this.extractRequestedDateYmd(utterance) ??
-              session.record.extractedFields.preferredDate,
+            requestedDateYmd,
             timePreference,
           });
           if (bookRes.requestedDateUnavailable) {
@@ -1357,8 +1567,30 @@ export class ConversationOrchestrator {
           }
         }
 
+        // Deterministic safety guard: never let Claude accidentally transfer or hang up
+        // a normal booking, reschedule, or mid-call conversation.
+        const allowWarmTransfer =
+          triage.severity === "level1_urgent" ||
+          claudeResult.angerLevel === "angry" ||
+          callerAskedToSpeakToOwner(utterance);
+        const guardedWarmTransfer = Boolean(claudeResult.triggerWarmTransfer) && allowWarmTransfer;
+
+        const midCallChangeOrQuestion =
+          !isGoodbyeOrClosingPhrase(utterance) &&
+          (claudeResult.intent === "reschedule" ||
+            claudeResult.intent === "book" ||
+            claudeResult.intent === "price_enquiry" ||
+            claudeResult.intent === "general" ||
+            isInCallChangeOfMind(utterance) ||
+            /\?/.test(utterance) ||
+            Boolean(session.record.booked));
+        const guardedEndCall =
+          Boolean(claudeResult.endCall) &&
+          isGoodbyeOrClosingPhrase(utterance) &&
+          !midCallChangeOrQuestion;
+
         const shouldWarmTransfer =
-          (claudeResult.triggerWarmTransfer || triage.severity === "level1_urgent") &&
+          (guardedWarmTransfer || triage.severity === "level1_urgent") &&
           !session.warmTransferRequested;
         if (shouldWarmTransfer) {
           session.record.category = "Urgent";
@@ -1381,7 +1613,7 @@ export class ConversationOrchestrator {
 
         return {
           spokenText: claudeSpokenText,
-          endCall: claudeResult.endCall,
+          endCall: guardedEndCall,
           triggerWarmTransfer: shouldWarmTransfer || undefined,
           handoffData: shouldWarmTransfer
             ? {
@@ -1396,7 +1628,7 @@ export class ConversationOrchestrator {
                   session.record.serviceRequested ??
                   "Urgent enquiry",
               }
-            : claudeResult.endCall
+            : guardedEndCall
               ? { reason: claudeResult.intent }
               : undefined,
           latencyMs,
@@ -1470,30 +1702,71 @@ export class ConversationOrchestrator {
       };
     }
 
-    // 8. RESCHEDULE REQUEST FOR RETURNING CALLER
-    if (/\breschedule\b|\bmove\s+my\s+(?:booking|appointment)\b/i.test(utterance)) {
-      const existingBookings = await this.calendar.getBookingsForCaller(session.callerPhone);
-      if (existingBookings.length > 0) {
-        const latest = existingBookings[existingBookings.length - 1];
-        const targetDate =
-          this.extractRequestedDateYmd(utterance) ??
-          new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
-        const slots = await this.calendar.listAvailableSlots(
-          targetDate,
-          this.config.calendar.defaultSlotMinutes
-        );
-        if (slots.length > 0) {
-          const rescheduled = await this.calendar.rescheduleBooking(
-            latest.bookingId,
-            slots[0].startIso,
-            this.config.calendar.defaultSlotMinutes
-          );
-          if (rescheduled.ok) {
-            session.record.booked = true;
-            session.record.bookingId = rescheduled.booking.bookingId;
-            session.record.category = "Booked";
+    // 8. IN-CALL / RETURNING-CALLER RESCHEDULE
+    const utteranceRequestsReschedule =
+      /\breschedule\b|\bmove\s+my\s+(?:booking|appointment)\b/i.test(utterance) ||
+      isInCallChangeOfMind(utterance) ||
+      (Boolean(session.record.booked) &&
+        Boolean(this.extractRequestedDateYmd(utterance) || extractTimeOfDayPreference(utterance)));
+    if (utteranceRequestsReschedule) {
+      if (!session.record.bookingId) {
+        const existingBookings = await this.calendar.getBookingsForCaller(session.callerPhone);
+        if (existingBookings.length > 0) {
+          session.record.bookingId = existingBookings[existingBookings.length - 1].bookingId;
+          session.record.booked = true;
+        }
+      }
+
+      if (session.record.bookingId) {
+        const requestedDateYmd = this.extractRequestedDateYmd(utterance);
+        const timePreference = extractTimeOfDayPreference(utterance);
+        const preferredTime =
+          timePreference?.period ??
+          (timePreference?.hour !== undefined ? String(timePreference.hour) : undefined);
+
+        if (requestedDateYmd || timePreference || isInCallChangeOfMind(utterance)) {
+          if (!requestedDateYmd && !timePreference) {
+            session.lastAskedField = "slot";
+            const spokenText =
+              "Of course — which day and time would you prefer instead? I can check the next few days for you.";
+            const latencyMs = Math.round(performance.now() - t0);
+            session.record.transcript.push({
+              speaker: "ai",
+              text: spokenText,
+              timestamp: new Date().toISOString(),
+              latencyMs,
+            });
+            this.store.upsertCall(session.record);
+            return { spokenText, endCall: false, latencyMs };
+          }
+
+          const rescheduleRes = await this.executeReschedule(session, {
+            requestedDateYmd,
+            preferredTime,
+          });
+          if (rescheduleRes.rescheduled && rescheduleRes.label) {
             session.lastAskedField = null;
-            const spokenText = `No problem, I've rescheduled your ${rescheduled.booking.serviceName} to ${slots[0].label}. I'll text you the updated confirmation now.`;
+            const spokenText = `No problem, I've moved your ${rescheduleRes.serviceName ?? "appointment"} to ${rescheduleRes.label}. I'll text you the updated confirmation now. Is there anything else I can help with?`;
+            const latencyMs = Math.round(performance.now() - t0);
+            session.record.transcript.push({
+              speaker: "ai",
+              text: spokenText,
+              timestamp: new Date().toISOString(),
+              latencyMs,
+            });
+            this.store.upsertCall(session.record);
+            return { spokenText, endCall: false, latencyMs };
+          }
+          if (rescheduleRes.requestedDateUnavailable) {
+            if (rescheduleRes.nextAvailableDateYmd) {
+              session.record.extractedFields.offeredDateYmd = rescheduleRes.nextAvailableDateYmd;
+            }
+            session.lastAskedField = "slot";
+            const spokenText = this.unavailableRescheduleSpokenText(
+              session,
+              rescheduleRes,
+              timePreference
+            );
             const latencyMs = Math.round(performance.now() - t0);
             session.record.transcript.push({
               speaker: "ai",
@@ -1550,7 +1823,7 @@ export class ConversationOrchestrator {
       return { spokenText, endCall: false, latencyMs };
     }
 
-    if (wantsBooking && hasPostcodeIfRequired) {
+    if (wantsBooking && hasPostcodeIfRequired && !session.record.booked) {
       const timePreference = this.currentTimePreference(session, utterance);
       const shortYes = /^(?:yes|yeah|yep|yea|sure|please|yes please|yeah please)\.?$/i.test(utterance.trim());
       const requestedDateYmd =

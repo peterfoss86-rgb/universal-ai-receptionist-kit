@@ -125,6 +125,30 @@ export class SmsService {
     });
   }
 
+  async sendBookingRescheduleConfirmation(params: {
+    callerPhone: string;
+    slot: string;
+    address: string;
+    service: string;
+    nowMs?: number;
+  }): Promise<SmsLogEntry> {
+    const body = renderTemplate(this.config.smsTemplates.bookingConfirmed, {
+      companyName: this.config.companyName,
+      slot: params.slot,
+      address: params.address,
+      service: params.service,
+      ownerName: this.config.ownerName,
+    });
+    return this.sendSms({
+      to: params.callerPhone,
+      body: body.replace(/^/, "Updated booking — "),
+      purpose: "caller_confirmation",
+      // Separate bucket so an in-call reschedule is not swallowed by the original confirmation guard.
+      repeatGuardBucket: "caller_reschedule",
+      nowMs: params.nowMs,
+    });
+  }
+
   async sendPhotoUploadInvite(params: {
     callerPhone: string;
     callSid: string;

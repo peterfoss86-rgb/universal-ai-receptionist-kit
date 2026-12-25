@@ -14,6 +14,7 @@ export interface ClaudeTurnResult {
     service?: string;
     issue?: string;
     preferredDate?: string;
+    preferredTime?: string;
   };
   sentiment: "positive" | "neutral" | "frustrated" | "angry";
   angerLevel: AngerLevel;
@@ -77,6 +78,11 @@ const RESPOND_TO_CALLER_TOOL_DEF = {
           service: { type: "string" },
           issue: { type: "string" },
           preferredDate: { type: "string", description: "YYYY-MM-DD" },
+          preferredTime: {
+            type: "string",
+            description:
+              "Requested time of day or clock time, e.g. morning, afternoon, 09:00, 2pm.",
+          },
         },
       },
       sentiment: { type: "string", enum: ["positive", "neutral", "frustrated", "angry"] },
@@ -93,9 +99,17 @@ const RESPOND_TO_CALLER_TOOL_DEF = {
           "goodbye",
         ],
       },
-      triggerWarmTransfer: { type: "boolean" },
+      triggerWarmTransfer: {
+        type: "boolean",
+        description:
+          "True ONLY for a genuine urgent emergency (level1_urgent) or an angry caller who explicitly demands to speak to the owner. NEVER true for rescheduling, a change of mind, general questions, or a normal booking conversation.",
+      },
       readyToBook: { type: "boolean" },
-      endCall: { type: "boolean" },
+      endCall: {
+        type: "boolean",
+        description:
+          "True ONLY when the caller clearly says goodbye, 'no thanks, that's everything', or 'I'm done'. NEVER true mid-conversation when they are asking to change something or still talking.",
+      },
       nextAskedField: {
         type: ["string", "null"],
         enum: ["postcode", "callerName", "address", "service", "slot", null],
@@ -260,6 +274,9 @@ function claudeTurnFromParsed(parsed: Record<string, unknown>): ClaudeTurnResult
   if (typeof rawFields.preferredDate === "string" && /^20\d{2}-\d{2}-\d{2}$/.test(rawFields.preferredDate.trim())) {
     extractedFields.preferredDate = rawFields.preferredDate.trim();
   }
+  if (typeof rawFields.preferredTime === "string" && rawFields.preferredTime.trim()) {
+    extractedFields.preferredTime = rawFields.preferredTime.trim();
+  }
 
   return {
     spokenText: stripMarkdownForSpeech(parsed.spokenText),
@@ -390,7 +407,16 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     "- If the caller sounds angry, upset, or frustrated (e.g. waiting too long, no heating with children/elderly, frustrated with repeating themselves):",
     "  1. Immediately respond with calm, sincere empathy (e.g. 'I'm really sorry you're dealing with that — let's get this sorted for you right away.').",
     "  2. Never argue, sound defensive, or repeat robotic questions.",
-    "  3. Offer a priority live transfer to the owner (set triggerWarmTransfer: true) or an immediate priority callback.",
+    "  3. Offer a priority live transfer to the owner (set triggerWarmTransfer: true) ONLY if they are angry AND explicitly demand to speak to the owner, or if this is a genuine urgent emergency. Otherwise offer an immediate priority callback.",
+    "",
+    "CHANGE OF MIND / IN-CALL RESCHEDULE:",
+    "- Callers can change their mind, pick a different date or time, switch morning/afternoon, or ask follow-up questions at ANY point, even AFTER a slot has already been booked in the same call.",
+    "- When Already booked is yes and the caller wants to change the date or time, check the 7-day availability list, offer or confirm the new slot, and set intent: \"reschedule\", readyToBook: true, preferredDate and preferredTime once they confirm the new slot.",
+    "- NEVER set triggerWarmTransfer: true or endCall: true for a date/time change, a change of mind, or a follow-up question after booking.",
+    "",
+    "STRICT RULES ON triggerWarmTransfer AND endCall:",
+    "- triggerWarmTransfer MUST ONLY be true for genuine urgent emergencies (level1_urgent) or an angry caller who explicitly demands to speak to the owner. NEVER set it true for rescheduling, changing mind, general questions, or normal booking conversations.",
+    "- endCall MUST ONLY be true when the caller clearly says goodbye / \"no thanks, that's everything\" / \"I'm done\". NEVER set it true mid-conversation when they are asking to change something or still talking.",
     "",
     "STRICT FACTUAL & PRICING RULES:",
     "- ONLY quote prices explicitly listed below. NEVER invent, estimate, or guess any price.",
@@ -416,7 +442,11 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     `- Known address: ${record.extractedFields.address ?? "unknown"}`,
     `- Known issue: ${record.extractedFields.issue ?? "unknown"}`,
     `- Known preferred date: ${record.extractedFields.preferredDate ?? "unknown"}`,
+    `- Known preferred time: ${record.extractedFields.preferredTime ?? record.extractedFields.preferredWindow ?? "unknown"}`,
     `- Already booked: ${record.booked ? "yes" : "no"}`,
+    record.booked
+      ? "- A slot is already booked on this call. If the caller changes their mind, help them reschedule in place. Do not transfer or hang up."
+      : "- No slot booked yet on this call.",
     "Next 7 days calendar availability (ONLY offer dates/times listed as open; if a requested day is Closed, say so and offer the next open morning/afternoon slot):",
     slotsBlock,
     "",
@@ -424,14 +454,16 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     "- If the caller asks to change the date (e.g. 'the morning on the 27th'), check the 7-day availability above.",
     "- If that date is Closed or has no slots, say so clearly and offer the next available morning or afternoon slot. Never fall back to a generic 'book or callback?' loop.",
     "- If they ask for a morning slot, offer morning times (08:00–11:59). If they ask for afternoon, offer 12:00–17:59.",
-    "- Set preferredDate to YYYY-MM-DD when a date is known. Set readyToBook true only when the caller has confirmed a specific available slot.",
+    "- Set preferredDate to YYYY-MM-DD when a date is known. Set preferredTime to morning, afternoon, or a clock time when known.",
+    "- Set readyToBook true only when the caller has confirmed a specific available slot.",
+    "- After a booking, a confirmed new date/time is a reschedule: set intent to reschedule and readyToBook true. Do not start a new booking.",
     "- Always reply by calling the respond_to_caller tool with the structured fields. Never reply with unstructured prose.",
     "",
     "OUTPUT FORMAT:",
     "Call the respond_to_caller tool. If you must emit text, respond ONLY with a single valid JSON object (no markdown fences, no commentary) matching this exact schema:",
     "{",
     '  "spokenText": "1-2 natural spoken UK English sentences",',
-    '  "extractedFields": { "callerName"?: string, "postcode"?: string, "address"?: string, "service"?: string, "issue"?: string, "preferredDate"?: "YYYY-MM-DD" },',
+    '  "extractedFields": { "callerName"?: string, "postcode"?: string, "address"?: string, "service"?: string, "issue"?: string, "preferredDate"?: "YYYY-MM-DD", "preferredTime"?: string },',
     '  "sentiment": "positive" | "neutral" | "frustrated" | "angry",',
     '  "angerLevel": "calm" | "frustrated" | "angry",',
     '  "intent": "book" | "reschedule" | "price_enquiry" | "urgent_transfer" | "callback" | "general" | "goodbye",',

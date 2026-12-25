@@ -309,9 +309,30 @@ export function createReceptionistServer(
     const callSid = String(req.body?.CallSid ?? `CA_failover_${Date.now()}`);
     const callStatus = String(req.body?.CallStatus ?? "failed");
     const relayError = req.body?.ErrorCode || req.body?.HandoffData;
+    const existing = store.getCall(callSid);
+    const hasRealConversation = Boolean(
+      existing && ((existing.transcript?.length ?? 0) > 0 || existing.booked)
+    );
 
-    // Trigger missed-call text-back when ConversationRelay errors, times out, or fails
-    if (callStatus !== "completed" || relayError || !store.getCall(callSid)?.booked) {
+    if (hasRealConversation && existing) {
+      // Preserve transcript, extracted fields, and any booking. Never replace a real
+      // conversation with a blank Failover SMS record.
+      existing.transcript = [
+        ...(existing.transcript ?? []),
+        {
+          speaker: "system",
+          text: "[failover] ConversationRelay ended; existing call record preserved",
+          timestamp: nowProvider().toISOString(),
+        },
+      ];
+      if (!existing.booked && (callStatus !== "completed" || relayError)) {
+        const sent = await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+        existing.smsSentIds = [...(existing.smsSentIds ?? []), sent.id];
+        existing.unbookedReason =
+          existing.unbookedReason ?? "Failover triggered after conversation — missed-call SMS sent";
+      }
+      store.upsertCall(existing);
+    } else if (callStatus !== "completed" || relayError || !existing?.booked) {
       const sent = await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
       store.upsertCall({
         callSid,
