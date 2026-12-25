@@ -61,6 +61,13 @@ export class MockCalendarAdapter implements CalendarAdapter {
   }
 
   async listAvailableSlots(dateYmd: string, durationMinutes: number): Promise<SlotCandidate[]> {
+    const [year, month, day] = dateYmd.split("-").map(Number);
+    if (!year || !month || !day) return [];
+    const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+    if (!this.config.businessHours.days.includes(weekday)) {
+      return [];
+    }
+
     const [startH, startM] = this.config.businessHours.start.split(":").map(Number);
     const [endH, endM] = this.config.businessHours.end.split(":").map(Number);
 

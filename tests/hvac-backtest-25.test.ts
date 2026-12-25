@@ -269,7 +269,7 @@ describe("HVAC UK Pack — Full 25-Point Automated Backtest Suite (T01–T25)", 
 
     const reply = await sendWsAndWait(ws, {
       type: "prompt",
-      voicePrompt: "My postcode is TQ1 4AE and my name is Sarah Jenkins, please book a boiler service tomorrow",
+      voicePrompt: "My postcode is TQ1 4AE and my name is Sarah Jenkins, please book a boiler service for 2026-12-28",
     });
     expect(reply.type).toBe("text");
     expect(String(reply.token)).toContain("booked");

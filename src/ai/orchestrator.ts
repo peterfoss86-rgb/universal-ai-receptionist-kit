@@ -39,6 +39,7 @@ export interface CallSession {
   lastAskedField: AskedField;
   postcodeAttempts: number;
   postcodeSmsFallbackSent: boolean;
+  callbackConfirmed: boolean;
 }
 
 const NON_NAME_WORDS = new Set([
@@ -246,6 +247,285 @@ export function extractSpokenUkPostcode(rawInput: string): string | null {
   return normaliseUkPostcode(rawInput) ?? normaliseUkPostcode(normaliseSpokenUkPostcode(rawInput));
 }
 
+const MONTH_NAME_TO_NUMBER: Record<string, number> = {
+  january: 1,
+  jan: 1,
+  february: 2,
+  feb: 2,
+  march: 3,
+  mar: 3,
+  april: 4,
+  apr: 4,
+  may: 5,
+  june: 6,
+  jun: 6,
+  july: 7,
+  jul: 7,
+  august: 8,
+  aug: 8,
+  september: 9,
+  sept: 9,
+  sep: 9,
+  october: 10,
+  oct: 10,
+  november: 11,
+  nov: 11,
+  december: 12,
+  dec: 12,
+};
+
+const WEEKDAY_NAME_TO_NUMBER: Record<string, number> = {
+  sunday: 0,
+  monday: 1,
+  tuesday: 2,
+  wednesday: 3,
+  thursday: 4,
+  friday: 5,
+  saturday: 6,
+};
+
+const MONTH_NAME_PATTERN =
+  "january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec";
+
+export interface TimeOfDayPreference {
+  period?: "morning" | "afternoon";
+  hour?: number;
+}
+
+export interface BookingAttemptResult {
+  booked: boolean;
+  label?: string;
+  serviceName?: string;
+  priceText?: string;
+  requestedDateUnavailable?: boolean;
+  requestedDateYmd?: string;
+  nextAvailableLabel?: string;
+  nextAvailableDateYmd?: string;
+  nextAvailableStartIso?: string;
+}
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+export function ymdFromUtcDate(date: Date): string {
+  return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
+}
+
+export function utcDateFromYmd(ymd: string): Date {
+  const [year, month, day] = ymd.split("-").map(Number);
+  return new Date(Date.UTC(year, (month ?? 1) - 1, day ?? 1));
+}
+
+export function addDaysYmd(ymd: string, days: number): string {
+  const date = utcDateFromYmd(ymd);
+  date.setUTCDate(date.getUTCDate() + days);
+  return ymdFromUtcDate(date);
+}
+
+function isValidYmd(year: number, month: number, day: number): boolean {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function resolveMonthDay(now: Date, month: number, day: number): string | undefined {
+  const year = now.getUTCFullYear();
+  if (!isValidYmd(year, month, day) && !isValidYmd(year + 1, month, day)) return undefined;
+  const candidateYear = isValidYmd(year, month, day) ? year : year + 1;
+  const candidate = `${candidateYear}-${pad2(month)}-${pad2(day)}`;
+  if (candidate >= ymdFromUtcDate(now)) return candidate;
+  const nextYear = candidateYear + 1;
+  if (!isValidYmd(nextYear, month, day)) return undefined;
+  return `${nextYear}-${pad2(month)}-${pad2(day)}`;
+}
+
+function resolveDayOfMonth(now: Date, day: number): string | undefined {
+  if (day < 1 || day > 31) return undefined;
+  const year = now.getUTCFullYear();
+  const month = now.getUTCMonth() + 1;
+  if (day >= now.getUTCDate() && isValidYmd(year, month, day)) {
+    return `${year}-${pad2(month)}-${pad2(day)}`;
+  }
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextYear = month === 12 ? year + 1 : year;
+  if (isValidYmd(nextYear, nextMonth, day)) {
+    return `${nextYear}-${pad2(nextMonth)}-${pad2(day)}`;
+  }
+  return undefined;
+}
+
+function resolveWeekday(now: Date, weekday: number): string {
+  const today = ymdFromUtcDate(now);
+  const current = utcDateFromYmd(today).getUTCDay();
+  const delta = (weekday - current + 7) % 7;
+  return addDaysYmd(today, delta === 0 ? 0 : delta);
+}
+
+/**
+ * Parses ISO dates, "tomorrow", ordinal day-of-month ("the 27th"),
+ * month+day ("December 27"), and weekday names into YYYY-MM-DD.
+ */
+export function extractRequestedDateYmd(text: string, now = new Date()): string | undefined {
+  const isoMatch = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (isoMatch) return isoMatch[1];
+
+  if (/\btomorrow\b/i.test(text)) {
+    return addDaysYmd(ymdFromUtcDate(now), 1);
+  }
+
+  const monthFirst = text.match(
+    new RegExp(`\\b(${MONTH_NAME_PATTERN})\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b`, "i")
+  );
+  if (monthFirst) {
+    const month = MONTH_NAME_TO_NUMBER[monthFirst[1].toLowerCase()];
+    const day = Number(monthFirst[2]);
+    if (month) return resolveMonthDay(now, month, day);
+  }
+
+  const dayFirst = text.match(
+    new RegExp(`\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?(${MONTH_NAME_PATTERN})\\b`, "i")
+  );
+  if (dayFirst) {
+    const day = Number(dayFirst[1]);
+    const month = MONTH_NAME_TO_NUMBER[dayFirst[2].toLowerCase()];
+    if (month) return resolveMonthDay(now, month, day);
+  }
+
+  const ordinal = text.match(/\b(?:on\s+)?(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b/i);
+  if (ordinal) {
+    return resolveDayOfMonth(now, Number(ordinal[1]));
+  }
+
+  const weekdayMatch = text.match(
+    /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/i
+  );
+  if (weekdayMatch) {
+    const weekday = WEEKDAY_NAME_TO_NUMBER[weekdayMatch[1].toLowerCase()];
+    if (weekday !== undefined) return resolveWeekday(now, weekday);
+  }
+
+  return undefined;
+}
+
+/** Parses morning/afternoon or an explicit hour such as "9 o'clock" / "10am". */
+export function extractTimeOfDayPreference(text: string): TimeOfDayPreference | undefined {
+  const pmMatch = text.match(/\b(\d{1,2})\s*(?:pm|p\.m\.)\b/i);
+  if (pmMatch) {
+    const raw = Number(pmMatch[1]);
+    const hour = raw === 12 ? 12 : raw + 12;
+    return { hour, period: hour >= 12 ? "afternoon" : "morning" };
+  }
+
+  const amMatch = text.match(/\b(\d{1,2})\s*(?:am|a\.m\.)\b/i);
+  if (amMatch) {
+    const raw = Number(amMatch[1]);
+    const hour = raw === 12 ? 0 : raw;
+    return { hour, period: "morning" };
+  }
+
+  const oclockMatch = text.match(/\b(\d{1,2})\s*o'?clock\b/i);
+  if (oclockMatch) {
+    const raw = Number(oclockMatch[1]);
+    const hour = raw >= 1 && raw <= 7 ? raw + 12 : raw;
+    return { hour, period: hour >= 12 && hour < 18 ? "afternoon" : "morning" };
+  }
+
+  if (/\bmorning\b/i.test(text)) return { period: "morning" };
+  if (/\bafternoon\b/i.test(text)) return { period: "afternoon" };
+  return undefined;
+}
+
+export function isExplicitCallbackRequest(utterance: string): boolean {
+  return /\b(?:call\s*(?:me\s*)?back|callback|have\s+\w+\s+call)\b/i.test(utterance);
+}
+
+export function formatAvailabilityDayLabel(ymd: string): string {
+  const date = utcDateFromYmd(ymd);
+  const weekday = date.toLocaleDateString("en-GB", { weekday: "long", timeZone: "UTC" });
+  const day = date.getUTCDate();
+  const month = date.toLocaleDateString("en-GB", { month: "short", timeZone: "UTC" });
+  return `${weekday} ${day} ${month} (${ymd})`;
+}
+
+export function formatSpokenDay(ymd: string): string {
+  const date = utcDateFromYmd(ymd);
+  const weekday = date.toLocaleDateString("en-GB", { weekday: "long", timeZone: "UTC" });
+  const day = date.getUTCDate();
+  const suffix =
+    day % 10 === 1 && day !== 11 ? "st" : day % 10 === 2 && day !== 12 ? "nd" : day % 10 === 3 && day !== 13 ? "rd" : "th";
+  return `${weekday} the ${day}${suffix}`;
+}
+
+export function formatSpokenHour(startIso: string): string {
+  const hour = Number(startIso.slice(11, 13));
+  if (hour === 0) return "12am";
+  if (hour === 12) return "12pm";
+  if (hour > 12) return `${hour - 12}pm`;
+  return `${hour}am`;
+}
+
+function slotHour(startIso: string): number {
+  return Number(startIso.slice(11, 13));
+}
+
+export function pickMatchingSlot<T extends { startIso: string }>(
+  slots: T[],
+  preference?: TimeOfDayPreference
+): T | undefined {
+  if (slots.length === 0) return undefined;
+  if (!preference) return slots[0];
+
+  if (preference.hour !== undefined) {
+    const exact = slots.find((slot) => slotHour(slot.startIso) === preference.hour);
+    if (exact) return exact;
+  }
+  if (preference.period === "morning") {
+    const morning = slots.find((slot) => {
+      const hour = slotHour(slot.startIso);
+      return hour >= 8 && hour <= 11;
+    });
+    if (morning) return morning;
+  }
+  if (preference.period === "afternoon") {
+    const afternoon = slots.find((slot) => {
+      const hour = slotHour(slot.startIso);
+      return hour >= 12 && hour <= 17;
+    });
+    if (afternoon) return afternoon;
+  }
+  return slots[0];
+}
+
+export async function buildSevenDayAvailability(
+  calendar: CalendarAdapter,
+  durationMinutes: number,
+  now = new Date()
+): Promise<{ summary: string; slots: Array<{ startIso: string; label: string }> }> {
+  const today = ymdFromUtcDate(now);
+  const lines: string[] = [];
+  const slots: Array<{ startIso: string; label: string }> = [];
+
+  for (let offset = 1; offset <= 7; offset += 1) {
+    const ymd = addDaysYmd(today, offset);
+    const daySlots = await calendar.listAvailableSlots(ymd, durationMinutes).catch(() => []);
+    const dayLabel = formatAvailabilityDayLabel(ymd);
+    if (daySlots.length === 0) {
+      lines.push(`${dayLabel}: Closed / no standard slots`);
+      continue;
+    }
+    const times = daySlots.map((slot) => slot.startIso.slice(11, 16)).join(", ");
+    lines.push(`${dayLabel}: ${times}`);
+    for (const slot of daySlots) {
+      slots.push({
+        startIso: slot.startIso,
+        label: `${dayLabel} ${slot.startIso.slice(11, 16)}`,
+      });
+    }
+  }
+
+  return { summary: lines.join("\n"), slots };
+}
+
 function normaliseClosingText(text: string): string {
   return text
     .toLowerCase()
@@ -407,6 +687,7 @@ export class ConversationOrchestrator {
       lastAskedField: null,
       postcodeAttempts: 0,
       postcodeSmsFallbackSent: false,
+      callbackConfirmed: false,
     };
   }
 
@@ -515,10 +796,95 @@ export class ConversationOrchestrator {
   }
 
   private extractRequestedDateYmd(text: string): string | undefined {
-    const isoMatch = text.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
-    if (isoMatch) return isoMatch[1];
-    if (/\btomorrow\b/i.test(text)) {
-      return new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    return extractRequestedDateYmd(text);
+  }
+
+  private rememberSchedulingPreference(session: CallSession, utterance: string): void {
+    const requestedDate = extractRequestedDateYmd(utterance);
+    if (requestedDate) {
+      session.record.extractedFields.preferredDate = requestedDate;
+    }
+    const preference = extractTimeOfDayPreference(utterance);
+    if (preference?.period) {
+      session.record.extractedFields.preferredWindow = preference.period;
+    }
+    if (preference?.hour !== undefined) {
+      session.record.extractedFields.preferredHour = String(preference.hour);
+    }
+  }
+
+  private currentTimePreference(session: CallSession, utterance: string): TimeOfDayPreference | undefined {
+    const fromUtterance = extractTimeOfDayPreference(utterance);
+    if (fromUtterance) return fromUtterance;
+    const storedHour = session.record.extractedFields.preferredHour;
+    const storedWindow = session.record.extractedFields.preferredWindow;
+    if (storedHour && /^\d{1,2}$/.test(storedHour)) {
+      const hour = Number(storedHour);
+      return {
+        hour,
+        period: storedWindow === "afternoon" || hour >= 12 ? "afternoon" : "morning",
+      };
+    }
+    if (storedWindow === "morning" || storedWindow === "afternoon") {
+      return { period: storedWindow };
+    }
+    return undefined;
+  }
+
+  private lastAiSpokenText(session: CallSession): string | undefined {
+    for (let i = session.record.transcript.length - 1; i >= 0; i -= 1) {
+      if (session.record.transcript[i].speaker === "ai") {
+        return session.record.transcript[i].text;
+      }
+    }
+    return undefined;
+  }
+
+  private avoidRepeatingPrompt(session: CallSession, spokenText: string, alternative: string): string {
+    const last = this.lastAiSpokenText(session);
+    if (last && last === spokenText) return alternative;
+    return spokenText;
+  }
+
+  private unavailableDateSpokenText(
+    session: CallSession,
+    bookRes: BookingAttemptResult,
+    preference?: TimeOfDayPreference
+  ): string {
+    const requested = bookRes.requestedDateYmd
+      ? formatSpokenDay(bookRes.requestedDateYmd)
+      : "that day";
+    const nextDay = bookRes.nextAvailableDateYmd
+      ? formatSpokenDay(bookRes.nextAvailableDateYmd)
+      : undefined;
+    const nextHour = bookRes.nextAvailableStartIso
+      ? formatSpokenHour(bookRes.nextAvailableStartIso)
+      : undefined;
+    const windowWord = preference?.period === "afternoon" ? "afternoon" : "morning";
+    const offer =
+      nextDay && nextHour
+        ? `the next ${windowWord} slot is ${nextDay} at ${nextHour}`
+        : nextDay
+          ? `the next available day is ${nextDay}`
+          : `${this.config.ownerName} can call you back`;
+    return this.avoidRepeatingPrompt(
+      session,
+      `We're closed on ${requested}, ${offer} — shall I book that for you?`,
+      `That date still has no slots. ${offer.charAt(0).toUpperCase()}${offer.slice(1)} — would you like me to book it, or have ${this.config.ownerName} call you back?`
+    );
+  }
+
+  private async findNextAvailableSlot(
+    fromYmd: string,
+    durationMinutes: number,
+    preference?: TimeOfDayPreference,
+    daysAhead = 7
+  ): Promise<{ dateYmd: string; slot: { startIso: string; label: string } } | undefined> {
+    for (let offset = 0; offset < daysAhead; offset += 1) {
+      const ymd = addDaysYmd(fromYmd, offset);
+      const slots = await this.calendar.listAvailableSlots(ymd, durationMinutes);
+      const chosen = pickMatchingSlot(slots, preference);
+      if (chosen) return { dateYmd: ymd, slot: chosen };
     }
     return undefined;
   }
@@ -538,19 +904,65 @@ export class ConversationOrchestrator {
 
   private async executeBooking(
     session: CallSession,
-    opts: { matchedService?: ServiceOffering; requestedDateYmd?: string }
-  ): Promise<{ booked: boolean; label?: string; serviceName?: string; priceText?: string }> {
+    opts: {
+      matchedService?: ServiceOffering;
+      requestedDateYmd?: string;
+      timePreference?: TimeOfDayPreference;
+    }
+  ): Promise<BookingAttemptResult> {
     const service = opts.matchedService ?? this.config.services[0];
     const serviceName = session.record.serviceRequested ?? service?.name ?? "Appointment";
     const duration = service?.durationMinutes ?? this.config.calendar.defaultSlotMinutes;
-    const targetDate =
-      opts.requestedDateYmd ??
-      new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const tomorrowYmd = addDaysYmd(ymdFromUtcDate(new Date()), 1);
+    const explicitDate = opts.requestedDateYmd;
+    const targetDate = explicitDate ?? tomorrowYmd;
+    const preference = opts.timePreference;
 
     const slots = await this.calendar.listAvailableSlots(targetDate, duration);
-    if (slots.length === 0) return { booked: false };
+    if (slots.length === 0) {
+      if (explicitDate) {
+        const next = await this.findNextAvailableSlot(addDaysYmd(explicitDate, 1), duration, preference, 7);
+        return {
+          booked: false,
+          requestedDateUnavailable: true,
+          requestedDateYmd: explicitDate,
+          nextAvailableLabel: next
+            ? `${formatSpokenDay(next.dateYmd)} at ${formatSpokenHour(next.slot.startIso)}`
+            : undefined,
+          nextAvailableDateYmd: next?.dateYmd,
+          nextAvailableStartIso: next?.slot.startIso,
+        };
+      }
 
-    const chosen = slots[0];
+      const next = await this.findNextAvailableSlot(tomorrowYmd, duration, preference, 7);
+      if (!next) return { booked: false };
+      return this.commitBooking(session, {
+        serviceName,
+        duration,
+        chosen: next.slot,
+        service,
+      });
+    }
+
+    const chosen = pickMatchingSlot(slots, preference) ?? slots[0];
+    return this.commitBooking(session, {
+      serviceName,
+      duration,
+      chosen,
+      service,
+    });
+  }
+
+  private async commitBooking(
+    session: CallSession,
+    opts: {
+      serviceName: string;
+      duration: number;
+      chosen: { startIso: string; label: string };
+      service?: ServiceOffering;
+    }
+  ): Promise<BookingAttemptResult> {
+    const { serviceName, duration, chosen, service } = opts;
     const booked = await this.calendar.bookSlot({
       callerName: session.record.callerName ?? "Caller",
       callerPhone: session.callerPhone,
@@ -673,17 +1085,22 @@ export class ConversationOrchestrator {
       };
     }
 
-    // 2b. POST-BOOKING CLOSING / "ANYTHING ELSE?" HANDLING
-    // Once a booking exists, a closing phrase ends the call warmly instead of
-    // looping back to the booking prompt, and "yes" asks what else they need.
-    if (session.record.bookingId) {
+    // 2b. POST-BOOKING / POST-CALLBACK CLOSING / "ANYTHING ELSE?" HANDLING
+    // Once a booking or callback exists, a closing phrase ends the call warmly
+    // instead of looping back to the booking prompt, and "yes" asks what else they need.
+    if (session.record.bookingId || session.callbackConfirmed) {
       let spokenText: string | undefined;
       let endCall = false;
       if (isPostBookingClosingPhrase(utterance)) {
-        spokenText =
-          "Lovely, thanks for calling " +
-          this.config.companyName +
-          ". We've got your booking confirmed by text — have a great day!";
+        spokenText = session.record.bookingId
+          ? "Lovely, thanks for calling " +
+            this.config.companyName +
+            ". We've got your booking confirmed by text — have a great day!"
+          : "Lovely, thanks for calling " +
+            this.config.companyName +
+            ". " +
+            this.config.ownerName +
+            " will call you back shortly — have a great day!";
         endCall = true;
       } else if (isShortAffirmative(utterance)) {
         spokenText = "Of course — what else can I help you with today?";
@@ -703,7 +1120,11 @@ export class ConversationOrchestrator {
     }
 
     // 3. EXTRACT STRUCTURED FIELDS (NAME, ADDRESS, SERVICE)
-    const maybeName = this.extractName(utterance, session.lastAskedField);
+    const maybeName =
+      this.extractName(utterance, session.lastAskedField) ??
+      (!session.record.callerName && !/\d/.test(utterance)
+        ? this.extractName(utterance, "callerName")
+        : undefined);
     if (maybeName && this.canUpdateCallerName(session, utterance)) {
       session.record.callerName = maybeName;
       session.record.extractedFields.callerName = maybeName;
@@ -725,6 +1146,8 @@ export class ConversationOrchestrator {
       session.record.extractedFields.details = utterance;
     }
 
+    this.rememberSchedulingPreference(session, utterance);
+
     // Track anger/frustration signal in deterministic mode too
     const ruleAnger = detectRuleBasedAnger(utterance);
     if (ruleAnger === "angry" || (ruleAnger === "frustrated" && session.record.angerLevel !== "angry")) {
@@ -734,8 +1157,13 @@ export class ConversationOrchestrator {
     }
 
     // 4. POSTCODE VALIDATION & SERVICE-AREA ROUTING (WHEN ENABLED)
+    const looksLikeBareNameReply =
+      Boolean(session.record.callerName) &&
+      !/\d/.test(utterance) &&
+      Boolean(this.extractName(utterance, "callerName"));
     const looksLikePostcodeAttempt =
       this.config.postcodeRouting.enabled &&
+      !looksLikeBareNameReply &&
       (session.lastAskedField === "postcode" ||
         /postcode|post code|tango|quebec|alpha|bravo|charlie|delta|echo|foxtrot|golf|hotel|india|juliet|kilo|lima|mike|november|oscar|papa|romeo|sierra|uniform|victor|whiskey|yankee|zulu/i.test(utterance) ||
         /\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/i.test(utterance) ||
@@ -827,10 +1255,10 @@ export class ConversationOrchestrator {
 
     // 5. ANTHROPIC CLAUDE UK CONVERSATION BRAIN (WHEN CONFIGURED)
     if (this.claudeClient?.isConfigured()) {
-      const tomorrowYmd = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
-      const availableSlots = await this.calendar
-        .listAvailableSlots(tomorrowYmd, this.config.calendar.defaultSlotMinutes)
-        .catch(() => []);
+      const availability = await buildSevenDayAvailability(
+        this.calendar,
+        this.config.calendar.defaultSlotMinutes
+      );
 
       const claudeResult = await this.claudeClient.generateTurn({
         config: this.config,
@@ -838,7 +1266,8 @@ export class ConversationOrchestrator {
         record: session.record,
         lastAskedField: session.lastAskedField,
         returningCaller: session.returningCaller,
-        availableSlots,
+        availableSlots: availability.slots,
+        availabilitySummary: availability.summary,
       });
 
       if (claudeResult) {
@@ -861,6 +1290,9 @@ export class ConversationOrchestrator {
         if (claudeResult.extractedFields.issue) {
           session.record.extractedFields.issue = claudeResult.extractedFields.issue;
           session.record.extractedFields.details = claudeResult.extractedFields.issue;
+        }
+        if (claudeResult.extractedFields.preferredDate) {
+          session.record.extractedFields.preferredDate = claudeResult.extractedFields.preferredDate;
         }
         if (claudeResult.extractedFields.postcode && !session.record.postcode && this.config.postcodeRouting.enabled) {
           const pcCheck = checkPostcodeServiceArea(
@@ -905,12 +1337,24 @@ export class ConversationOrchestrator {
         // Execute real booking if Claude signals readyToBook and postcode rule satisfied
         const hasPostcodeIfRequired =
           !this.config.postcodeRouting.enabled || Boolean(session.record.postcode);
+        let claudeSpokenText = claudeResult.spokenText;
         if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
-          await this.executeBooking(session, {
+          const timePreference = this.currentTimePreference(session, utterance);
+          const bookRes = await this.executeBooking(session, {
             matchedService: matchedService ?? this.matchService(session.record.serviceRequested ?? ""),
             requestedDateYmd:
-              claudeResult.extractedFields.preferredDate ?? this.extractRequestedDateYmd(utterance),
+              claudeResult.extractedFields.preferredDate ??
+              this.extractRequestedDateYmd(utterance) ??
+              session.record.extractedFields.preferredDate,
+            timePreference,
           });
+          if (bookRes.requestedDateUnavailable) {
+            if (bookRes.nextAvailableDateYmd) {
+              session.record.extractedFields.offeredDateYmd = bookRes.nextAvailableDateYmd;
+            }
+            session.lastAskedField = "slot";
+            claudeSpokenText = this.unavailableDateSpokenText(session, bookRes, timePreference);
+          }
         }
 
         const shouldWarmTransfer =
@@ -929,14 +1373,14 @@ export class ConversationOrchestrator {
         const latencyMs = Math.round(performance.now() - t0);
         session.record.transcript.push({
           speaker: "ai",
-          text: claudeResult.spokenText,
+          text: claudeSpokenText,
           timestamp: new Date().toISOString(),
           latencyMs,
         });
         this.store.upsertCall(session.record);
 
         return {
-          spokenText: claudeResult.spokenText,
+          spokenText: claudeSpokenText,
           endCall: claudeResult.endCall,
           triggerWarmTransfer: shouldWarmTransfer || undefined,
           handoffData: shouldWarmTransfer
@@ -1065,21 +1509,80 @@ export class ConversationOrchestrator {
     }
 
     // 9. BOOKING CONFIRMATION FLOW (WHEN CALLER ASKS TO BOOK OR CONFIRMS SLOT)
-    const wantsBooking = /\b(?:book|slot|appointment|tomorrow|schedule|yes\s+please|go\s+ahead|confirm)\b/i.test(
-      utterance
-    );
+    const explicitCallback = isExplicitCallbackRequest(utterance);
+    const requestedDateFromUtterance = this.extractRequestedDateYmd(utterance);
+    const slotAffirmation =
+      session.lastAskedField === "slot" &&
+      !explicitCallback &&
+      (/\b(?:yes|yeah|yep|sure|please|morning|afternoon)\b/i.test(utterance) ||
+        /\b\d{1,2}(?:st|nd|rd|th)\b/i.test(utterance) ||
+        Boolean(requestedDateFromUtterance));
+    const wantsBooking =
+      !explicitCallback &&
+      (/\b(?:book|slot|appointment|tomorrow|schedule|yes\s+please|go\s+ahead|confirm)\b/i.test(utterance) ||
+        slotAffirmation);
     const hasPostcodeIfRequired =
       !this.config.postcodeRouting.enabled || Boolean(session.record.postcode);
 
+    if (explicitCallback && session.record.callerName) {
+      session.record.category = "Callback Needed";
+      session.callbackConfirmed = true;
+      session.lastAskedField = null;
+      const callbackSms = await this.sms.sendSms({
+        to: session.callerPhone,
+        body: `${this.config.companyName}: Thanks ${session.record.callerName}, we have your details and ${this.config.ownerName} will call you back shortly.`,
+        purpose: "caller_callback",
+      });
+      session.record.smsSentIds.push(callbackSms.id);
+      const spokenText = this.avoidRepeatingPrompt(
+        session,
+        `No problem — ${this.config.ownerName} will call you back shortly. Is there anything else I can help with?`,
+        `${this.config.ownerName} has your callback request. What else can I help you with today?`
+      );
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
     if (wantsBooking && hasPostcodeIfRequired) {
+      const timePreference = this.currentTimePreference(session, utterance);
+      const shortYes = /^(?:yes|yeah|yep|yea|sure|please|yes please|yeah please)\.?$/i.test(utterance.trim());
+      const requestedDateYmd =
+        requestedDateFromUtterance ??
+        (shortYes ? session.record.extractedFields.offeredDateYmd : undefined) ??
+        session.record.extractedFields.preferredDate;
       const bookRes = await this.executeBooking(session, {
         matchedService,
-        requestedDateYmd: this.extractRequestedDateYmd(utterance),
+        requestedDateYmd,
+        timePreference,
       });
 
       if (bookRes.booked && bookRes.label) {
         session.lastAskedField = null;
         const spokenText = `That's all booked in for ${bookRes.serviceName}${bookRes.priceText ?? ""} on ${bookRes.label}. I've sent you a confirmation text with a quick photo-upload link. Is there anything else I can help with?`;
+        const latencyMs = Math.round(performance.now() - t0);
+        session.record.transcript.push({
+          speaker: "ai",
+          text: spokenText,
+          timestamp: new Date().toISOString(),
+          latencyMs,
+        });
+        this.store.upsertCall(session.record);
+        return { spokenText, endCall: false, latencyMs };
+      }
+
+      if (bookRes.requestedDateUnavailable) {
+        if (bookRes.nextAvailableDateYmd) {
+          session.record.extractedFields.offeredDateYmd = bookRes.nextAvailableDateYmd;
+        }
+        session.lastAskedField = "slot";
+        const spokenText = this.unavailableDateSpokenText(session, bookRes, timePreference);
         const latencyMs = Math.round(performance.now() - t0);
         session.record.transcript.push({
           speaker: "ai",
@@ -1120,8 +1623,15 @@ export class ConversationOrchestrator {
     // 11. GUIDED INTAKE NEXT QUESTION (DRIVEN BY ACTIVE INDUSTRY PACK)
     let nextPrompt: string;
     if (this.config.postcodeRouting.enabled && !session.record.postcode) {
+      const alreadyAskedPostcode = session.lastAskedField === "postcode";
       session.lastAskedField = "postcode";
-      nextPrompt = "I'd be happy to help with that. Could I take your postcode first so I can check our coverage?";
+      if (session.record.callerName && alreadyAskedPostcode) {
+        nextPrompt = `Thanks ${session.record.callerName}. Could I take your postcode please so I can check our coverage?`;
+      } else if (alreadyAskedPostcode) {
+        nextPrompt = "Sorry, I still need your postcode to check coverage — could you say it slowly for me?";
+      } else {
+        nextPrompt = "I'd be happy to help with that. Could I take your postcode first so I can check our coverage?";
+      }
     } else if (!session.record.callerName) {
       const alreadyAskedName = session.lastAskedField === "callerName";
       session.lastAskedField = "callerName";
@@ -1132,13 +1642,30 @@ export class ConversationOrchestrator {
       } else {
         nextPrompt = "Thanks for that. Could I take your name please?";
       }
-    } else if (session.record.bookingId) {
+    } else if (session.record.bookingId || session.callbackConfirmed) {
       session.lastAskedField = null;
       nextPrompt = "Of course — what else can I help you with today?";
     } else {
       session.lastAskedField = "slot";
-      nextPrompt = `Thanks ${session.record.callerName}. Would you like me to book our next available slot for you, or have ${this.config.ownerName} call you back?`;
+      const fallbackPrompt = `Thanks ${session.record.callerName}. Would you like me to book our next available slot for you, or have ${this.config.ownerName} call you back?`;
+      const availability = await buildSevenDayAvailability(
+        this.calendar,
+        this.config.calendar.defaultSlotMinutes
+      );
+      const nextOpen = availability.slots[0];
+      const rephrased = nextOpen
+        ? `I can book ${nextOpen.label} for you, ${session.record.callerName}. Shall I go ahead, or would you prefer ${this.config.ownerName} to call you back?`
+        : `I don't have a standard slot free in the next few days, ${session.record.callerName}. Shall I have ${this.config.ownerName} call you back?`;
+      nextPrompt = this.avoidRepeatingPrompt(session, fallbackPrompt, rephrased);
     }
+
+    nextPrompt = this.avoidRepeatingPrompt(
+      session,
+      nextPrompt,
+      session.record.callerName
+        ? `Sorry ${session.record.callerName}, I didn't quite catch that — could you say that again in a different way?`
+        : "Sorry, I didn't quite catch that — could you say that again in a different way?"
+    );
 
     const latencyMs = Math.round(performance.now() - t0);
     session.record.transcript.push({
