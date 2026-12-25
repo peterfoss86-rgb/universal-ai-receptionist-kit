@@ -7,6 +7,7 @@ export type CallCategory =
   | "Callback Needed"
   | "Out of Area"
   | "Spam"
+  | "spam_blocked"
   | "Failover SMS";
 
 export type CallOperatingMode =
@@ -18,6 +19,9 @@ export type CallOperatingMode =
 export type PostcodeZone = "core" | "extended" | "out_of_area" | "invalid" | "not_required";
 
 export type AngerLevel = "calm" | "frustrated" | "angry";
+
+/** Owner-facing caller mood used for dashboard badges and ROI/priority alerts. */
+export type CallerSentiment = "calm" | "urgent" | "frustrated";
 
 export type AskedField = "postcode" | "callerName" | "address" | "service" | "slot" | null;
 
@@ -260,6 +264,14 @@ export interface ClientProfile {
   createdAt: string;
   updatedAt: string;
   config: CompanyConfig;
+  /** E.164 numbers that should never start a booking flow for this client. */
+  spamBlocklist?: string[];
+  /** When false, skip blocklist and sales/robocall filtering. Defaults to true. */
+  spamGuardEnabled?: boolean;
+  /** Monthly receptionist fee used in the ROI card. Defaults to £149. */
+  monthlyFeeGbp?: number;
+  /** Fallback average job value when services have no prices. Defaults to £180. */
+  averageJobValueGbp?: number;
 }
 
 export interface ClientRegistryState {
@@ -295,6 +307,11 @@ export interface CallRecord {
   angerLevel?: AngerLevel;
   sentiment?: string;
   deescalationTriggered?: boolean;
+  callerSentiment?: CallerSentiment;
+  priorityEscalation?: boolean;
+  ownerSummarySms?: string;
+  ownerAlertDryRun?: boolean;
+  spamBlocked?: boolean;
   uploadedPhotos?: UploadedPhotoRecord[];
   warmTransferStatus?: "initiated" | "accepted" | "declined" | "failed" | "dry_run";
 }

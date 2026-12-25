@@ -33,8 +33,10 @@ const UNIVERSAL_999_RULE: SafetyRule = {
 
 const SPAM_SALES_PATTERNS: RegExp[] = [
   /\b(?:seo|search\s+engine\s+optimisation|google\s+ranking|first\s+page\s+of\s+google)\b/i,
+  /\b(?:google\s+(?:listing|my\s+business|business\s+profile)|claim\s+your\s+(?:google\s+)?listing)\b/i,
   /\b(?:business\s+directory|advertising\s+package|lead\s+generation\s+agency|marketing\s+agency)\b/i,
-  /\b(?:energy\s+broker|card\s+terminal\s+rates|merchant\s+services|solar\s+panel\s+grant)\b/i,
+  /\b(?:energy\s+broker|card\s+terminal\s+rates|merchant\s+services|solar\s+panel(?:s)?(?:\s+grant|\s+cold\s+call)?)\b/i,
+  /\b(?:ppi|payment\s+protection(?:\s+insurance)?|claim(?:ing)?\s+(?:back\s+)?ppi)\b/i,
   /\b(?:press\s+1\s+to\s+speak\s+to\s+an\s+advisor|automated\s+message\s+regarding\s+your\s+business)\b/i,
   /\b(?:we\s+noticed\s+your\s+website|promote\s+your\s+business\s+on\s+google)\b/i,
 ];

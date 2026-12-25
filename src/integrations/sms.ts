@@ -27,6 +27,10 @@ export class SmsService {
     this.onSpendGbp = opts.onSpendGbp;
   }
 
+  get isDryRun(): boolean {
+    return this.dryRun;
+  }
+
   private checkRepeatGuard(to: string, bucket: string, nowMs: number): boolean {
     const windowMs = this.config.smsRepeatGuardMinutes * 60_000;
     const key = `${to}:${bucket}`;
@@ -187,11 +191,13 @@ export class SmsService {
 
   async sendOwnerJobCard(record: CallRecord, nowMs?: number): Promise<SmsLogEntry> {
     const urgency =
-      record.category === "Safety Redirect"
-        ? "SAFETY REDIRECT"
-        : record.category === "Urgent"
-          ? "URGENT"
-          : "ROUTINE";
+      record.priorityEscalation || record.callerSentiment === "urgent" || record.callerSentiment === "frustrated"
+        ? "PRIORITY"
+        : record.category === "Safety Redirect"
+          ? "SAFETY REDIRECT"
+          : record.category === "Urgent"
+            ? "URGENT"
+            : "ROUTINE";
     const header = renderTemplate(this.config.smsTemplates.ownerJobCardHeader, {
       urgency,
       service: record.serviceRequested ?? "General Enquiry",
@@ -199,6 +205,7 @@ export class SmsService {
     });
     const lines = [
       header,
+      record.ownerSummarySms ?? null,
       `Caller: ${record.callerName ?? "Unknown"} — ${record.callerPhone}`,
       record.postcode ? `Postcode: ${record.postcode} (${record.postcodeZone ?? "n/a"})` : null,
       record.extractedFields.address ? `Address: ${record.extractedFields.address}` : null,
@@ -206,6 +213,9 @@ export class SmsService {
         ? `Details: ${record.extractedFields.issue ?? record.extractedFields.details}`
         : null,
       `Status: ${record.booked ? "Booked (" + (record.bookingId ?? "confirmed") + ")" : record.category}`,
+      record.priorityEscalation
+        ? `Priority: ${record.callerSentiment === "urgent" ? "Urgent" : "Frustrated"} caller — please call back promptly`
+        : null,
       `Dashboard: ${this.config.publicBaseUrl}/dashboard`,
     ].filter(Boolean);
 
