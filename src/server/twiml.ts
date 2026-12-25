@@ -25,12 +25,68 @@ export function buildGreetingText(config: ResolvedConfig, returningCallerName?: 
   return baseGreeting;
 }
 
+/**
+ * Speech-recognition hints for UK HVAC calls and postcodes. Fast-spoken UK
+ * postcodes (e.g. "TQ1 4AE") were being misheard on live calls, so we bias the
+ * recogniser towards common outward codes, NATO phonetics and HVAC vocabulary.
+ */
+export const UK_HVAC_POSTCODE_HINTS: string[] = [
+  "TQ1",
+  "TQ2",
+  "TQ3",
+  "TQ4",
+  "TQ5",
+  "EX1",
+  "EX2",
+  "PL1",
+  "boiler service",
+  "annual boiler service",
+  "boiler breakdown",
+  "radiator",
+  "landlord CP12",
+  "gas safety",
+  "thermostat",
+  "postcode",
+  "Tango",
+  "Quebec",
+  "Alpha",
+  "Bravo",
+  "Charlie",
+  "Delta",
+  "Echo",
+];
+
+export function buildConversationRelayHints(config: ResolvedConfig): string {
+  const routing = config.postcodeRouting;
+  const configuredPrefixes = routing
+    ? [
+        ...(routing.coreOutwardCodes ?? []),
+        ...(routing.extendedZones ?? []).flatMap((z) => z.outwardCodes ?? []),
+      ]
+    : [];
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const hint of [
+    ...config.mergedPronunciationHints,
+    ...UK_HVAC_POSTCODE_HINTS,
+    ...configuredPrefixes,
+  ]) {
+    const clean = String(hint ?? "").replace(/,/g, " ").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(clean);
+  }
+  return merged.join(", ");
+}
+
 export function buildConversationRelayTwiml(
   config: ResolvedConfig,
   opts: { wsUrl: string; returningCallerName?: string }
 ): string {
   const greeting = buildGreetingText(config, opts.returningCallerName);
-  const hints = config.mergedPronunciationHints.join(", ");
+  const hints = buildConversationRelayHints(config);
   const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
   const effectiveVoiceId =
     process.env.ELEVENLABS_VOICE_ID?.trim() ||

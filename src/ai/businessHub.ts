@@ -415,6 +415,19 @@ const BASE_SYSTEM_PROMPT = [
   "Return ONLY a single valid JSON object, with no markdown fences and no commentary.",
 ].join("\n");
 
+/**
+ * Resolves the Anthropic API key shared by the receptionist and the Business Hub.
+ * An empty ANTHROPIC_API_KEY="" on Render must never mask a populated
+ * ANTHROPIC_API_KEYANTHROPIC_API_KEY fallback.
+ */
+export function resolveAnthropicApiKey(): string {
+  return (
+    process.env.ANTHROPIC_API_KEY?.trim() ||
+    process.env.ANTHROPIC_API_KEYANTHROPIC_API_KEY?.trim() ||
+    ""
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Hub
 // ---------------------------------------------------------------------------
@@ -427,12 +440,7 @@ export class BusinessClaudeHub {
   private readonly endpoint: string;
 
   constructor(opts: BusinessHubOptions = {}) {
-    this.apiKey = (
-      opts.apiKey ??
-      process.env.ANTHROPIC_API_KEY ??
-      process.env.ANTHROPIC_API_KEYANTHROPIC_API_KEY ??
-      ""
-    ).trim();
+    this.apiKey = opts.apiKey !== undefined ? opts.apiKey.trim() : resolveAnthropicApiKey();
     this.model =
       (opts.model ?? process.env.ANTHROPIC_MODEL ?? DEFAULT_ANTHROPIC_MODEL).trim() || DEFAULT_ANTHROPIC_MODEL;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;

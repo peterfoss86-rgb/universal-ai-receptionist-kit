@@ -52,6 +52,20 @@ const DEFAULT_ANTHROPIC_ENDPOINT = "https://api.anthropic.com/v1/messages";
 export const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
 const DEFAULT_TIMEOUT_MS = 8000;
 
+/**
+ * Resolves the Anthropic API key from the environment.
+ * Render may hold an EMPTY ANTHROPIC_API_KEY="" alongside the populated doubled
+ * name ANTHROPIC_API_KEYANTHROPIC_API_KEY (from an earlier paste mistake), so an
+ * empty/whitespace value must never mask the populated fallback.
+ */
+export function resolveAnthropicApiKey(): string {
+  return (
+    process.env.ANTHROPIC_API_KEY?.trim() ||
+    process.env.ANTHROPIC_API_KEYANTHROPIC_API_KEY?.trim() ||
+    ""
+  );
+}
+
 function stripMarkdownForSpeech(text: string): string {
   return text
     .replace(/\*\*(.*?)\*\*/g, "$1")
@@ -242,7 +256,7 @@ export class ClaudeConversationClient {
   private readonly endpoint: string;
 
   constructor(opts: ClaudeClientOptions = {}) {
-    this.apiKey = (opts.apiKey ?? process.env.ANTHROPIC_API_KEY ?? process.env.ANTHROPIC_API_KEYANTHROPIC_API_KEY ?? "").trim();
+    this.apiKey = opts.apiKey !== undefined ? opts.apiKey.trim() : resolveAnthropicApiKey();
     this.model = (opts.model ?? process.env.ANTHROPIC_MODEL ?? DEFAULT_ANTHROPIC_MODEL).trim();
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchImpl = opts.fetchImpl ?? fetch;
@@ -367,10 +381,14 @@ export class ClaudeConversationClient {
   }
 }
 
-export function createDefaultClaudeClient(): ClaudeConversationClient | undefined {
+export function createClaudeClientFromEnv(): ClaudeConversationClient | undefined {
   if (process.env.DISABLE_LLM === "true") return undefined;
   if (process.env.NODE_ENV === "test") return undefined;
-  const apiKey = (process.env.ANTHROPIC_API_KEY ?? process.env.ANTHROPIC_API_KEYANTHROPIC_API_KEY ?? "").trim();
+  const apiKey = resolveAnthropicApiKey();
   if (!apiKey) return undefined;
   return new ClaudeConversationClient({ apiKey });
+}
+
+export function createDefaultClaudeClient(): ClaudeConversationClient | undefined {
+  return createClaudeClientFromEnv();
 }

@@ -1,5 +1,5 @@
 import { detectSpamOrSalesCall, runSafetyTriage } from "../triage/safetyTriage.js";
-import { checkPostcodeServiceArea } from "../routing/postcodeRouter.js";
+import { checkPostcodeServiceArea, normaliseUkPostcode } from "../routing/postcodeRouter.js";
 import {
   createDefaultClaudeClient,
   type ClaudeConversationClient,
@@ -157,7 +157,143 @@ const NON_NAME_WORDS = new Set([
   "in",
   "on",
   "at",
+  // Closing / filler phrases must never be captured as a caller's name
+  // (live call: "I'm done" was captured as the name "I'm Done").
+  "done",
+  "finished",
+  "complete",
+  "completed",
+  "all",
 ]);
+
+const NATO_PHONETIC_TO_CHAR: Record<string, string> = {
+  alpha: "A",
+  alfa: "A",
+  bravo: "B",
+  charlie: "C",
+  delta: "D",
+  echo: "E",
+  foxtrot: "F",
+  golf: "G",
+  hotel: "H",
+  india: "I",
+  juliet: "J",
+  juliett: "J",
+  kilo: "K",
+  lima: "L",
+  mike: "M",
+  november: "N",
+  oscar: "O",
+  papa: "P",
+  quebec: "Q",
+  romeo: "R",
+  sierra: "S",
+  tango: "T",
+  uniform: "U",
+  victor: "V",
+  whiskey: "W",
+  whisky: "W",
+  xray: "X",
+  yankee: "Y",
+  zulu: "Z",
+};
+
+const SPOKEN_DIGIT_TO_CHAR: Record<string, string> = {
+  zero: "0",
+  oh: "0",
+  nought: "0",
+  one: "1",
+  two: "2",
+  three: "3",
+  four: "4",
+  five: "5",
+  six: "6",
+  seven: "7",
+  eight: "8",
+  nine: "9",
+};
+
+/**
+ * Normalises spoken UK postcodes before handing them to the postcode router:
+ *  - NATO phonetic words: "Tango Quebec one four Alpha Echo" -> "T Q 1 4 A E"
+ *  - spoken digits: "one" -> "1", "zero"/"oh" -> "0"
+ *  - "B for Bravo" / "D as in Delta" style clarifications -> the letter
+ *  - spaced letters: "T Q 1 4 A E" -> "TQ1 4AE" (resolved by the router)
+ */
+export function normaliseSpokenUkPostcode(rawInput: string): string {
+  let text = rawInput
+    .toLowerCase()
+    .replace(/[\u2019']/g, "'")
+    .replace(/\bx[\s-]?ray\b/g, "xray")
+    .replace(/[,.;:!?/\-]+/g, " ");
+
+  // "B for Bravo", "D as in Delta", "T like Tango" -> keep the phonetic word only
+  text = text.replace(
+    /\b[a-z]\s+(?:for|as\s+in|like|is\s+for)\s+([a-z]+)\b/g,
+    (m, word: string) => (NATO_PHONETIC_TO_CHAR[word] ? " " + word + " " : m)
+  );
+
+  const tokens = text.split(/\s+/).filter(Boolean).map((tok) => {
+    if (NATO_PHONETIC_TO_CHAR[tok]) return NATO_PHONETIC_TO_CHAR[tok];
+    if (SPOKEN_DIGIT_TO_CHAR[tok]) return SPOKEN_DIGIT_TO_CHAR[tok];
+    return tok;
+  });
+  return tokens.join(" ");
+}
+
+/** Extracts a normalised UK postcode ("TQ1 4AE") from spoken / phonetic / spaced input. */
+export function extractSpokenUkPostcode(rawInput: string): string | null {
+  return normaliseUkPostcode(rawInput) ?? normaliseUkPostcode(normaliseSpokenUkPostcode(rawInput));
+}
+
+function normaliseClosingText(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[\u2019']/g, "'")
+    .replace(/[^a-z0-9'\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const CLOSING_FILLER_WORDS = new Set([
+  "no", "nope", "nah", "thank", "thanks", "thankyou", "you", "nothing", "else",
+  "that's", "thats", "that", "is", "it's", "its", "all", "fine", "i'm", "im", "i",
+  "am", "done", "now", "good", "bye", "goodbye", "cheers", "ok", "okay", "lovely",
+  "great", "perfect", "brilliant", "cool", "right", "then", "for", "today", "much",
+  "very", "well", "so", "just", "it", "ta", "mate", "finished", "and",
+]);
+
+const CLOSING_SIGNAL_WORDS = new Set([
+  "no", "nope", "nah", "thank", "thanks", "thankyou", "nothing", "all", "fine",
+  "done", "good", "bye", "goodbye", "cheers", "finished", "ta",
+]);
+
+/**
+ * True when, after a booking, the caller's utterance is purely a closing /
+ * negative phrase such as "No. Thank you." or "No. That's fine. I'm done now. I'm done."
+ */
+export function isPostBookingClosingPhrase(utterance: string): boolean {
+  const n = normaliseClosingText(utterance);
+  if (!n) return false;
+  const words = n.split(" ");
+  if (!words.every((w) => CLOSING_FILLER_WORDS.has(w))) return false;
+  return words.some((w) => CLOSING_SIGNAL_WORDS.has(w));
+}
+
+/** True for a short affirmative reply such as "Yes." / "Yeah" / "Yes please". */
+export function isShortAffirmative(utterance: string): boolean {
+  const n = normaliseClosingText(utterance);
+  return /^(?:yes|yeah|yep|yea|yes please|yeah please|sure|please|go on|i do|there is)(?: please)?$/.test(n);
+}
+
+/** True when the caller explicitly corrects their name, e.g. "actually my name is ...". */
+export function isExplicitNameCorrection(utterance: string): boolean {
+  return (
+    /\bactually\b[^.?!]*\b(?:my\s+name\s+is|name's|it's|its|i'm|im|i\s+am|call\s+me|this\s+is)\b/i.test(utterance) ||
+    /\b(?:sorry|correction|no)[,\s]+(?:my\s+name\s+is|name's)\b/i.test(utterance) ||
+    /\bmy\s+name\s+is\s+(?:actually|really)\b/i.test(utterance)
+  );
+}
 
 function formatNameCandidate(raw: string): string | undefined {
   const words = raw
@@ -318,6 +454,16 @@ export class ConversationOrchestrator {
       return this.config.services.find((s) => s.id === "regular-clean");
     }
     return undefined;
+  }
+
+  /**
+   * Never overwrite an already-captured caller name unless the caller explicitly
+   * corrects it ("actually my name is ...") or we had just asked for their name.
+   */
+  private canUpdateCallerName(session: CallSession, utterance: string): boolean {
+    if (!session.record.callerName) return true;
+    if (isExplicitNameCorrection(utterance)) return true;
+    return session.lastAskedField === "callerName" && !session.record.bookingId;
   }
 
   extractName(text: string, lastAskedField: AskedField = null): string | undefined {
@@ -527,9 +673,38 @@ export class ConversationOrchestrator {
       };
     }
 
+    // 2b. POST-BOOKING CLOSING / "ANYTHING ELSE?" HANDLING
+    // Once a booking exists, a closing phrase ends the call warmly instead of
+    // looping back to the booking prompt, and "yes" asks what else they need.
+    if (session.record.bookingId) {
+      let spokenText: string | undefined;
+      let endCall = false;
+      if (isPostBookingClosingPhrase(utterance)) {
+        spokenText =
+          "Lovely, thanks for calling " +
+          this.config.companyName +
+          ". We've got your booking confirmed by text — have a great day!";
+        endCall = true;
+      } else if (isShortAffirmative(utterance)) {
+        spokenText = "Of course — what else can I help you with today?";
+        session.lastAskedField = null;
+      }
+      if (spokenText) {
+        const latencyMs = Math.round(performance.now() - t0);
+        session.record.transcript.push({
+          speaker: "ai",
+          text: spokenText,
+          timestamp: new Date().toISOString(),
+          latencyMs,
+        });
+        this.store.upsertCall(session.record);
+        return { spokenText, endCall, latencyMs };
+      }
+    }
+
     // 3. EXTRACT STRUCTURED FIELDS (NAME, ADDRESS, SERVICE)
     const maybeName = this.extractName(utterance, session.lastAskedField);
-    if (maybeName) {
+    if (maybeName && this.canUpdateCallerName(session, utterance)) {
       session.record.callerName = maybeName;
       session.record.extractedFields.callerName = maybeName;
     }
@@ -562,14 +737,17 @@ export class ConversationOrchestrator {
     const looksLikePostcodeAttempt =
       this.config.postcodeRouting.enabled &&
       (session.lastAskedField === "postcode" ||
-        /postcode|post code|tango|quebec|alpha|bravo|charlie|delta|echo/i.test(utterance) ||
+        /postcode|post code|tango|quebec|alpha|bravo|charlie|delta|echo|foxtrot|golf|hotel|india|juliet|kilo|lima|mike|november|oscar|papa|romeo|sierra|uniform|victor|whiskey|yankee|zulu/i.test(utterance) ||
         /\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/i.test(utterance) ||
         /\b[A-Z]\s+[A-Z]\s+\d/i.test(utterance));
 
     let justCapturedCorePostcode: string | undefined;
 
     if (looksLikePostcodeAttempt && !session.record.postcode) {
-      const pcResult = checkPostcodeServiceArea(utterance, this.config.postcodeRouting);
+      const pcResult = checkPostcodeServiceArea(
+        normaliseUkPostcode(utterance) ? utterance : normaliseSpokenUkPostcode(utterance),
+        this.config.postcodeRouting
+      );
       session.record.postcodeZone = pcResult.zone;
       if (pcResult.normalisedPostcode) {
         session.record.postcode = pcResult.normalisedPostcode;
@@ -667,7 +845,7 @@ export class ConversationOrchestrator {
         // Merge validated extracted fields from Claude
         if (claudeResult.extractedFields.callerName) {
           const safeName = formatNameCandidate(claudeResult.extractedFields.callerName);
-          if (safeName) {
+          if (safeName && this.canUpdateCallerName(session, utterance)) {
             session.record.callerName = safeName;
             session.record.extractedFields.callerName = safeName;
           }
@@ -954,6 +1132,9 @@ export class ConversationOrchestrator {
       } else {
         nextPrompt = "Thanks for that. Could I take your name please?";
       }
+    } else if (session.record.bookingId) {
+      session.lastAskedField = null;
+      nextPrompt = "Of course — what else can I help you with today?";
     } else {
       session.lastAskedField = "slot";
       nextPrompt = `Thanks ${session.record.callerName}. Would you like me to book our next available slot for you, or have ${this.config.ownerName} call you back?`;
