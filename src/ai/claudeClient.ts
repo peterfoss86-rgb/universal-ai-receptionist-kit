@@ -46,11 +46,72 @@ export interface ClaudeTurnContext {
   lastAskedField: AskedField;
   returningCaller?: CallRecord;
   availableSlots: Array<{ startIso: string; label: string }>;
+  /** Full next-7-days availability, labelled with weekday + date. */
+  availabilitySummary?: string;
 }
 
 const DEFAULT_ANTHROPIC_ENDPOINT = "https://api.anthropic.com/v1/messages";
 export const DEFAULT_ANTHROPIC_MODEL = "claude-haiku-4-5-20251001";
 const DEFAULT_TIMEOUT_MS = 8000;
+const RESPOND_TO_CALLER_TOOL = "respond_to_caller";
+
+const RESPOND_TO_CALLER_TOOL_DEF = {
+  name: RESPOND_TO_CALLER_TOOL,
+  description:
+    "Return the live receptionist reply and structured call-state fields for this turn. Always call this tool; never reply with unstructured prose.",
+  input_schema: {
+    type: "object",
+    additionalProperties: false,
+    properties: {
+      spokenText: {
+        type: "string",
+        description: "1-2 natural spoken UK English sentences for the caller.",
+      },
+      extractedFields: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          callerName: { type: "string" },
+          postcode: { type: "string" },
+          address: { type: "string" },
+          service: { type: "string" },
+          issue: { type: "string" },
+          preferredDate: { type: "string", description: "YYYY-MM-DD" },
+        },
+      },
+      sentiment: { type: "string", enum: ["positive", "neutral", "frustrated", "angry"] },
+      angerLevel: { type: "string", enum: ["calm", "frustrated", "angry"] },
+      intent: {
+        type: "string",
+        enum: [
+          "book",
+          "reschedule",
+          "price_enquiry",
+          "urgent_transfer",
+          "callback",
+          "general",
+          "goodbye",
+        ],
+      },
+      triggerWarmTransfer: { type: "boolean" },
+      readyToBook: { type: "boolean" },
+      endCall: { type: "boolean" },
+      nextAskedField: {
+        type: ["string", "null"],
+        enum: ["postcode", "callerName", "address", "service", "slot", null],
+      },
+    },
+    required: [
+      "spokenText",
+      "sentiment",
+      "angerLevel",
+      "intent",
+      "triggerWarmTransfer",
+      "readyToBook",
+      "endCall",
+    ],
+  },
+} as const;
 
 /**
  * Resolves the Anthropic API key from the environment.
@@ -76,7 +137,27 @@ function stripMarkdownForSpeech(text: string): string {
     .trim();
 }
 
-function parseJsonFromModelText(raw: string): Record<string, unknown> | null {
+function warnGenerateTurnFailure(reason: string): void {
+  console.warn(`[claudeClient] generateTurn failed: ${reason}`);
+}
+
+function looksLikeJsonGarbage(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("```")) return true;
+  if (/"spokenText"\s*:/.test(trimmed) || /"extractedFields"\s*:/.test(trimmed)) return true;
+  if (/[{[]/.test(trimmed) && /[}\]]/.test(trimmed) && /"\w+"\s*:/.test(trimmed)) return true;
+  return false;
+}
+
+function isCleanSpokenSentence(text: string): boolean {
+  const spoken = stripMarkdownForSpeech(text);
+  if (!spoken || spoken.length < 2) return false;
+  if (looksLikeJsonGarbage(spoken) || looksLikeJsonGarbage(text)) return false;
+  return /[A-Za-z]/.test(spoken);
+}
+
+export function parseJsonFromModelText(raw: string): Record<string, unknown> | null {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   const candidate = fenced ? fenced[1].trim() : trimmed;
@@ -149,8 +230,113 @@ function normaliseAskedField(val: unknown): AskedField | undefined {
   return undefined;
 }
 
+function claudeTurnFromParsed(parsed: Record<string, unknown>): ClaudeTurnResult | null {
+  if (typeof parsed.spokenText !== "string" || !parsed.spokenText.trim()) {
+    return null;
+  }
+
+  const angerLevel = normaliseAngerLevel(parsed.angerLevel);
+  const rawFields =
+    parsed.extractedFields && typeof parsed.extractedFields === "object"
+      ? (parsed.extractedFields as Record<string, unknown>)
+      : {};
+
+  const extractedFields: ClaudeTurnResult["extractedFields"] = {};
+  if (typeof rawFields.callerName === "string" && rawFields.callerName.trim()) {
+    extractedFields.callerName = rawFields.callerName.trim();
+  }
+  if (typeof rawFields.postcode === "string" && rawFields.postcode.trim()) {
+    extractedFields.postcode = rawFields.postcode.trim();
+  }
+  if (typeof rawFields.address === "string" && rawFields.address.trim()) {
+    extractedFields.address = rawFields.address.trim();
+  }
+  if (typeof rawFields.service === "string" && rawFields.service.trim()) {
+    extractedFields.service = rawFields.service.trim();
+  }
+  if (typeof rawFields.issue === "string" && rawFields.issue.trim()) {
+    extractedFields.issue = rawFields.issue.trim();
+  }
+  if (typeof rawFields.preferredDate === "string" && /^20\d{2}-\d{2}-\d{2}$/.test(rawFields.preferredDate.trim())) {
+    extractedFields.preferredDate = rawFields.preferredDate.trim();
+  }
+
+  return {
+    spokenText: stripMarkdownForSpeech(parsed.spokenText),
+    extractedFields,
+    sentiment: normaliseSentiment(parsed.sentiment, angerLevel),
+    angerLevel,
+    intent: normaliseIntent(parsed.intent),
+    triggerWarmTransfer: Boolean(parsed.triggerWarmTransfer),
+    readyToBook: Boolean(parsed.readyToBook),
+    endCall: Boolean(parsed.endCall),
+    nextAskedField: normaliseAskedField(parsed.nextAskedField),
+  };
+}
+
+function recoverPlainSpokenTurn(text: string): ClaudeTurnResult | null {
+  if (!isCleanSpokenSentence(text)) return null;
+  return {
+    spokenText: stripMarkdownForSpeech(text),
+    extractedFields: {},
+    sentiment: "neutral",
+    angerLevel: "calm",
+    intent: "general",
+    triggerWarmTransfer: false,
+    readyToBook: false,
+    endCall: false,
+  };
+}
+
+type AnthropicContentBlock = {
+  type: string;
+  text?: string;
+  name?: string;
+  input?: unknown;
+};
+
+function parseAnthropicTurnContent(content: AnthropicContentBlock[] | undefined): {
+  result: ClaudeTurnResult | null;
+  failureReason?: string;
+} {
+  if (!content || content.length === 0) {
+    return { result: null, failureReason: "parse failure: empty content" };
+  }
+
+  const toolBlock = content.find(
+    (c) =>
+      c.type === "tool_use" &&
+      (c.name === RESPOND_TO_CALLER_TOOL || !c.name) &&
+      c.input &&
+      typeof c.input === "object" &&
+      !Array.isArray(c.input)
+  );
+  if (toolBlock?.input && typeof toolBlock.input === "object") {
+    const fromTool = claudeTurnFromParsed(toolBlock.input as Record<string, unknown>);
+    if (fromTool) return { result: fromTool };
+    return { result: null, failureReason: "parse failure: tool_use missing spokenText" };
+  }
+
+  const textBlock = content.find((c) => c.type === "text" && typeof c.text === "string");
+  if (!textBlock?.text) {
+    return { result: null, failureReason: "parse failure: no text or tool_use block" };
+  }
+
+  const parsed = parseJsonFromModelText(textBlock.text);
+  if (parsed) {
+    const fromJson = claudeTurnFromParsed(parsed);
+    if (fromJson) return { result: fromJson };
+    return { result: null, failureReason: "parse failure: JSON missing spokenText" };
+  }
+
+  const recovered = recoverPlainSpokenTurn(textBlock.text);
+  if (recovered) return { result: recovered };
+
+  return { result: null, failureReason: "parse failure: response was not structured JSON or a clean spoken sentence" };
+}
+
 export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
-  const { config, record, lastAskedField, returningCaller, availableSlots } = ctx;
+  const { config, record, lastAskedField, returningCaller, availableSlots, availabilitySummary } = ctx;
 
   const servicesBlock = config.services
     .map((s) => {
@@ -174,9 +360,10 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
           .join("\n")
       : "None";
 
-  const slotsBlock =
-    availableSlots.length > 0
-      ? availableSlots.slice(0, 4).map((s) => `- ${s.label} (${s.startIso})`).join("\n")
+  const slotsBlock = availabilitySummary?.trim()
+    ? availabilitySummary.trim()
+    : availableSlots.length > 0
+      ? availableSlots.map((s) => `- ${s.label} (${s.startIso})`).join("\n")
       : "No immediate slots fetched — offer to arrange a callback.";
 
   const returningBlock = returningCaller
@@ -228,12 +415,20 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     `- Known service: ${record.serviceRequested ?? "unknown"}`,
     `- Known address: ${record.extractedFields.address ?? "unknown"}`,
     `- Known issue: ${record.extractedFields.issue ?? "unknown"}`,
+    `- Known preferred date: ${record.extractedFields.preferredDate ?? "unknown"}`,
     `- Already booked: ${record.booked ? "yes" : "no"}`,
-    "Next available calendar slots:",
+    "Next 7 days calendar availability (ONLY offer dates/times listed as open; if a requested day is Closed, say so and offer the next open morning/afternoon slot):",
     slotsBlock,
     "",
+    "BOOKING RULES:",
+    "- If the caller asks to change the date (e.g. 'the morning on the 27th'), check the 7-day availability above.",
+    "- If that date is Closed or has no slots, say so clearly and offer the next available morning or afternoon slot. Never fall back to a generic 'book or callback?' loop.",
+    "- If they ask for a morning slot, offer morning times (08:00–11:59). If they ask for afternoon, offer 12:00–17:59.",
+    "- Set preferredDate to YYYY-MM-DD when a date is known. Set readyToBook true only when the caller has confirmed a specific available slot.",
+    "- Always reply by calling the respond_to_caller tool with the structured fields. Never reply with unstructured prose.",
+    "",
     "OUTPUT FORMAT:",
-    "Respond ONLY with a single valid JSON object (no markdown fences, no commentary) matching this exact schema:",
+    "Call the respond_to_caller tool. If you must emit text, respond ONLY with a single valid JSON object (no markdown fences, no commentary) matching this exact schema:",
     "{",
     '  "spokenText": "1-2 natural spoken UK English sentences",',
     '  "extractedFields": { "callerName"?: string, "postcode"?: string, "address"?: string, "service"?: string, "issue"?: string, "preferredDate"?: "YYYY-MM-DD" },',
@@ -313,67 +508,35 @@ export class ClaudeConversationClient {
         },
         body: JSON.stringify({
           model: this.model,
-          max_tokens: 380,
+          max_tokens: 512,
           temperature: 0.3,
           system: systemPrompt,
+          tools: [RESPOND_TO_CALLER_TOOL_DEF],
+          tool_choice: { type: "tool", name: RESPOND_TO_CALLER_TOOL },
           messages: historyMessages,
         }),
         signal: controller.signal,
       });
 
       if (!res.ok) {
+        warnGenerateTurnFailure(`HTTP status ${res.status}`);
         return null;
       }
 
       const data = (await res.json()) as {
-        content?: Array<{ type: string; text?: string }>;
+        content?: AnthropicContentBlock[];
       };
-      const textBlock = data.content?.find((c) => c.type === "text" && typeof c.text === "string");
-      if (!textBlock?.text) return null;
-
-      const parsed = parseJsonFromModelText(textBlock.text);
-      if (!parsed || typeof parsed.spokenText !== "string" || !parsed.spokenText.trim()) {
+      const parsed = parseAnthropicTurnContent(data.content);
+      if (!parsed.result) {
+        warnGenerateTurnFailure(parsed.failureReason ?? "parse failure");
         return null;
       }
-
-      const angerLevel = normaliseAngerLevel(parsed.angerLevel);
-      const rawFields =
-        parsed.extractedFields && typeof parsed.extractedFields === "object"
-          ? (parsed.extractedFields as Record<string, unknown>)
-          : {};
-
-      const extractedFields: ClaudeTurnResult["extractedFields"] = {};
-      if (typeof rawFields.callerName === "string" && rawFields.callerName.trim()) {
-        extractedFields.callerName = rawFields.callerName.trim();
-      }
-      if (typeof rawFields.postcode === "string" && rawFields.postcode.trim()) {
-        extractedFields.postcode = rawFields.postcode.trim();
-      }
-      if (typeof rawFields.address === "string" && rawFields.address.trim()) {
-        extractedFields.address = rawFields.address.trim();
-      }
-      if (typeof rawFields.service === "string" && rawFields.service.trim()) {
-        extractedFields.service = rawFields.service.trim();
-      }
-      if (typeof rawFields.issue === "string" && rawFields.issue.trim()) {
-        extractedFields.issue = rawFields.issue.trim();
-      }
-      if (typeof rawFields.preferredDate === "string" && /^20\d{2}-\d{2}-\d{2}$/.test(rawFields.preferredDate.trim())) {
-        extractedFields.preferredDate = rawFields.preferredDate.trim();
-      }
-
-      return {
-        spokenText: stripMarkdownForSpeech(parsed.spokenText),
-        extractedFields,
-        sentiment: normaliseSentiment(parsed.sentiment, angerLevel),
-        angerLevel,
-        intent: normaliseIntent(parsed.intent),
-        triggerWarmTransfer: Boolean(parsed.triggerWarmTransfer),
-        readyToBook: Boolean(parsed.readyToBook),
-        endCall: Boolean(parsed.endCall),
-        nextAskedField: normaliseAskedField(parsed.nextAskedField),
-      };
-    } catch {
+      return parsed.result;
+    } catch (err) {
+      const aborted =
+        (err instanceof Error && err.name === "AbortError") ||
+        (typeof err === "object" && err !== null && "name" in err && (err as { name?: string }).name === "AbortError");
+      warnGenerateTurnFailure(aborted ? "timeout" : `request error: ${err instanceof Error ? err.message : "unknown"}`);
       return null;
     } finally {
       clearTimeout(timer);
