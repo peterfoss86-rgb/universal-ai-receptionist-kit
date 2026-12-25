@@ -126,6 +126,7 @@ export function attachConversationRelayWs(params: {
           // Internal latency tracking only; never sent to Twilio.
           if (process.env.RELAY_LATENCY_LOG === "true") console.debug(`[conversation-relay] turn latency ${outcome.latencyMs}ms`);
         }
+        // Always speak the turn before any transfer work so the caller is never cut off mid-reply.
         safeSend({
           type: "text",
           token: outcome.spokenText,
@@ -146,7 +147,9 @@ export function attachConversationRelayWs(params: {
             summary,
           });
           session.record.warmTransferStatus = transferRes.status;
-          if (!transferRes.ok) {
+          // Dry-run / unconfigured / failed transfers must keep the ConversationRelay
+          // session alive. Never send `end` here — that hits the Connect failover action.
+          if (!transferRes.ok || transferRes.dryRun) {
             safeSend({
               type: "text",
               token: `I couldn't reach ${params.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`,
