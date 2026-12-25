@@ -4,6 +4,7 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import type { WebSocketServer } from "ws";
 import { ConversationOrchestrator } from "../ai/orchestrator.js";
 import type { ClaudeConversationClient } from "../ai/claudeClient.js";
+import { BusinessClaudeHub, type BusinessHubOptions } from "../ai/businessHub.js";
 import { ReceptionistStore } from "../dashboard/store.js";
 import { renderDashboardHtml } from "../dashboard/html.js";
 import { createCalendarAdapter, type CalendarAdapter } from "../integrations/calendar.js";
@@ -46,6 +47,8 @@ export interface ReceptionistServerOptions {
   claudeClient?: ClaudeConversationClient;
   transferService?: TwilioTransferService;
   urlImporterOptions?: UrlImporterOptions;
+  businessHub?: BusinessClaudeHub;
+  businessHubOptions?: BusinessHubOptions;
 }
 
 export interface ReceptionistServerBundle {
@@ -135,6 +138,7 @@ export function createReceptionistServer(
     "/api/sar",
     "/api/retention/purge",
     "/api/setup",
+    "/api/claude",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -556,6 +560,33 @@ export function createReceptionistServer(
       const message = err instanceof Error ? err.message : "Failed to import website";
       res.status(400).json({ error: message });
     }
+  });
+
+  // 9b. HVAC Business Claude Hub (draft-only; admin-protected via adminPaths)
+  const businessHub = opts.businessHub ?? new BusinessClaudeHub(opts.businessHubOptions);
+  const hubBody = (req: Request): Record<string, unknown> =>
+    req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+
+  app.get("/api/claude/status", (_req, res) => {
+    res.json(businessHub.getStatus());
+  });
+
+  app.post("/api/claude/email-draft", async (req, res) => {
+    res.json(await businessHub.draftMailerLiteEmail(hubBody(req)));
+  });
+
+  app.post("/api/claude/quote-draft", async (req, res) => {
+    res.json(await businessHub.draftShopifyQuote(hubBody(req)));
+  });
+
+  app.post("/api/claude/social-draft", async (req, res) => {
+    res.json(await businessHub.draftBufferSocialPost(hubBody(req)));
+  });
+
+  app.post("/api/claude/ads-summary", async (req, res) => {
+    res.json(await businessHub.summarizeGoogleAds(hubBody(req)));
   });
 
   // 10. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
