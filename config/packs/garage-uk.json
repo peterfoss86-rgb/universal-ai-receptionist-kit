@@ -1,0 +1,69 @@
+{
+  "packId": "garage-uk",
+  "name": "UK Garage, MOT & Vehicle Servicing",
+  "description": "Universal UK independent garage & MOT centre reception pack for MOTs, servicing, diagnostics, brakes, tyres, and breakdowns.",
+  "defaultRoleTitle": "AI Garage Receptionist",
+  "defaultTeamMemberTitle": "mechanic",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "MOT",
+    "DPF",
+    "cambelt",
+    "diagnostics",
+    "brake pads",
+    "courtesy car"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Driver Name",
+      "required": true,
+      "promptHint": "Ask for the caller's name."
+    },
+    {
+      "key": "vehicleReg",
+      "label": "Registration / Make & Model",
+      "required": true,
+      "promptHint": "Ask for their vehicle registration or make and model."
+    },
+    {
+      "key": "service",
+      "label": "Work Required",
+      "required": true,
+      "promptHint": "Ask if they need an MOT, service, diagnostics, or repair."
+    },
+    {
+      "key": "details",
+      "label": "Symptoms / Warning Lights",
+      "required": false,
+      "promptHint": "Note any warning lights, noises, or MOT expiry date."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "garage_roadside_fire_crash",
+      "name": "Vehicle Fire / Live Motorway Danger / Injury Crash",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bcar\\s+(?:is\\s+)?on\\s+fire\\b",
+        "\\bsmoke\\s+pouring\\s+from\\s+the\\s+engine\\b",
+        "\\bjust\\s+had\\s+a\\s+crash\\b",
+        "\\bstranded\\s+on\\s+(?:the\\s+)?(?:live\\s+lane|motorway)\\b"
+      ],
+      "emergencyNumber": "999",
+      "script": "If your vehicle is on fire, someone is injured, or you are in a dangerous live lane on a motorway, please get to safety behind the barrier and call 999 straight away.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (999)"
+    }
+  ],
+  "urgentKeywords": [
+    "mot expires today",
+    "brakes grinding",
+    "won't start",
+    "breakdown",
+    "recovery",
+    "warning light red"
+  ],
+  "photoUploadPrompt": "Tap here to share a photo of any dashboard warning light or tyre/damage:",
+  "llmDomainInstructions": "You are a helpful, down-to-earth British English receptionist for an independent UK garage and MOT centre. Capture the caller's name, vehicle registration/make, and what work is needed. Only quote configured MOT/service prices and never promise exact repair quotes before inspection."
+}

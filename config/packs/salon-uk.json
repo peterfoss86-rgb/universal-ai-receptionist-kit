@@ -1,0 +1,65 @@
+{
+  "packId": "salon-uk",
+  "name": "UK Hair, Beauty & Aesthetics Salon",
+  "description": "Universal UK salon reception pack for haircuts, colouring, skin treatments, patch-test reminders, and rescheduling.",
+  "defaultRoleTitle": "AI Salon Receptionist",
+  "defaultTeamMemberTitle": "stylist",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "balayage",
+    "toner",
+    "patch test",
+    "keratin",
+    "microneedling"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Client Name",
+      "required": true,
+      "promptHint": "Ask for the client's name."
+    },
+    {
+      "key": "service",
+      "label": "Treatment / Service",
+      "required": true,
+      "promptHint": "Ask which treatment or hair service they would like to book."
+    },
+    {
+      "key": "preferredStylist",
+      "label": "Preferred Stylist / Therapist",
+      "required": false,
+      "promptHint": "Ask if they have a preferred stylist or therapist."
+    },
+    {
+      "key": "preferredWindow",
+      "label": "Preferred Day & Time",
+      "required": false,
+      "promptHint": "Ask what day and time suits them best."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "salon_allergic_reaction_emergency",
+      "name": "Severe Allergic Reaction / Anaphylaxis",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\b(?:anaphylaxis|throat\\s+closing|struggling\\s+to\\s+breathe|severe\\s+allergic\\s+reaction)\\b",
+        "\\bface\\s+swelling\\s+up\\s+badly\\b"
+      ],
+      "emergencyNumber": "999",
+      "script": "If you are having a severe allergic reaction or struggling to breathe, please hang up and call 999 immediately.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (999)"
+    }
+  ],
+  "urgentKeywords": [
+    "wedding tomorrow",
+    "colour fix",
+    "same day",
+    "cancellation slot",
+    "today"
+  ],
+  "photoUploadPrompt": "Tap here to share an inspiration photo of the look you'd like:",
+  "llmDomainInstructions": "You are a friendly, upbeat British English salon receptionist. Help clients book, reschedule, or ask about configured treatments and prices. Remind new colour clients that a quick patch test may be needed 48 hours beforehand."
+}

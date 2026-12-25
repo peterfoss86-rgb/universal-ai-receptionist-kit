@@ -17,6 +17,20 @@ export type CallOperatingMode =
 
 export type PostcodeZone = "core" | "extended" | "out_of_area" | "invalid" | "not_required";
 
+export type AngerLevel = "calm" | "frustrated" | "angry";
+
+export type AskedField = "postcode" | "callerName" | "address" | "service" | "slot" | null;
+
+export interface UploadedPhotoRecord {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploadedAt: string;
+  note?: string;
+  dataUrlPreview?: string;
+}
+
 export interface SafetyRule {
   id: string;
   name: string;
@@ -136,6 +150,7 @@ export interface CompanyConfig {
   voice: {
     ttsProvider: "ElevenLabs" | "Google" | "Amazon";
     voiceId: string;
+    elevenLabsVoiceId?: string;
     language: string; // e.g. "en-GB"
     transcriptionProvider: "Deepgram" | "Google";
     speechModel: string; // e.g. "nova-3-general"
@@ -256,6 +271,11 @@ export interface CallRecord {
   estimatedCostGbp: number;
   audioPurged?: boolean;
   transcriptPurged?: boolean;
+  angerLevel?: AngerLevel;
+  sentiment?: string;
+  deescalationTriggered?: boolean;
+  uploadedPhotos?: UploadedPhotoRecord[];
+  warmTransferStatus?: "initiated" | "accepted" | "declined" | "failed" | "dry_run";
 }
 
 export interface SmsLogEntry {

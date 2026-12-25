@@ -61,6 +61,7 @@ const CompanyConfigSchema = z.object({
   voice: z.object({
     ttsProvider: z.enum(["ElevenLabs", "Google", "Amazon"]),
     voiceId: z.string().min(1),
+    elevenLabsVoiceId: z.string().min(1).optional(),
     language: z.string().min(2),
     transcriptionProvider: z.enum(["Deepgram", "Google"]),
     speechModel: z.string().min(1),

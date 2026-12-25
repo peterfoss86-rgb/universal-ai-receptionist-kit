@@ -1,0 +1,69 @@
+{
+  "packId": "estate-agent-uk",
+  "name": "UK Estate & Letting Agency",
+  "description": "Universal UK estate and letting agent reception pack for property viewings, valuations, landlord enquiries, and tenant maintenance.",
+  "defaultRoleTitle": "AI Property Receptionist",
+  "defaultTeamMemberTitle": "negotiator",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "Rightmove",
+    "Zoopla",
+    "valuation",
+    "tenancy",
+    "EPC",
+    "viewing"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Caller Name",
+      "required": true,
+      "promptHint": "Ask for the caller's full name."
+    },
+    {
+      "key": "service",
+      "label": "Enquiry Type",
+      "required": true,
+      "promptHint": "Ask if they are booking a viewing, requesting a valuation, or reporting a tenancy enquiry."
+    },
+    {
+      "key": "propertyRef",
+      "label": "Property Address / Reference",
+      "required": false,
+      "promptHint": "Ask which property or road they are calling about."
+    },
+    {
+      "key": "details",
+      "label": "Buyer / Tenant Position",
+      "required": true,
+      "promptHint": "Note whether they are chain-free, mortgage-approved, or looking to move soon."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "estate_agent_gas_fire_emergency",
+      "name": "Tenant Gas Smell or Fire Emergency",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bsmell\\s+(?:of\\s+)?gas\\b",
+        "\\bgas\\s+leak\\b",
+        "\\bhouse\\s+(?:is\\s+)?on\\s+fire\\b",
+        "\\bcarbon\\s+monoxide\\s+alarm\\b"
+      ],
+      "emergencyNumber": "0800 111 999",
+      "script": "If you smell gas in a property, please open windows, do not touch electrical switches, get outside safely, and call the National Gas Emergency Service on 0800 111 999 immediately — or 999 if there is fire or anyone feels unwell.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (0800 111 999 / 999)"
+    }
+  ],
+  "urgentKeywords": [
+    "valuation",
+    "offer",
+    "locked out",
+    "burst pipe in rental",
+    "viewing today",
+    "cash buyer"
+  ],
+  "photoUploadPrompt": "Tap here to share any property or maintenance photos:",
+  "llmDomainInstructions": "You are a polished, approachable British English receptionist for a UK estate and letting agency. Book property viewings and market valuations, capture the property road/reference and caller's buying or renting position, and escalate urgent tenant emergencies cleanly."
+}

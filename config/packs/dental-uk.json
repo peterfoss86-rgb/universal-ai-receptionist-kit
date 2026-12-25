@@ -1,0 +1,69 @@
+{
+  "packId": "dental-uk",
+  "name": "UK Dental Practice",
+  "description": "Universal UK dental reception pack for check-ups, hygienist visits, cosmetic consultations, and urgent toothache triage.",
+  "defaultRoleTitle": "AI Dental Receptionist",
+  "defaultTeamMemberTitle": "dentist",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "hygienist",
+    "Invisalign",
+    "root canal",
+    "NHS",
+    "Denplan"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Patient Name",
+      "required": true,
+      "promptHint": "Ask for the patient's full name."
+    },
+    {
+      "key": "service",
+      "label": "Appointment Type",
+      "required": true,
+      "promptHint": "Ask if they need a check-up, hygienist, emergency appointment, or consultation."
+    },
+    {
+      "key": "patientStatus",
+      "label": "New or Existing Patient",
+      "required": false,
+      "promptHint": "Ask if they are an existing or new patient."
+    },
+    {
+      "key": "details",
+      "label": "Symptoms / Notes",
+      "required": true,
+      "promptHint": "Note any pain, broken tooth, or treatment enquiry."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "dental_airway_bleeding_emergency",
+      "name": "Facial Swelling Affecting Breathing / Uncontrolled Bleeding",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\b(?:swelling|swollen).*(?:breathing|swallow|throat|eye\\s+closed)\\b",
+        "\\b(?:uncontrolled|won'?t\\s+stop)\\s+bleeding\\b",
+        "\\bknocked\\s+out\\s+unconscious\\b",
+        "\\bdifficulty\\s+breathing\\b"
+      ],
+      "emergencyNumber": "999",
+      "script": "If facial swelling is affecting your breathing or swallowing, or bleeding will not stop, please hang up and call 999 or go straight to A and E immediately.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (999)"
+    }
+  ],
+  "urgentKeywords": [
+    "toothache",
+    "broken tooth",
+    "abscess",
+    "swollen gum",
+    "emergency appointment",
+    "same day",
+    "in agony"
+  ],
+  "photoUploadPrompt": "Tap here to share a photo of a broken tooth or referral letter if helpful:",
+  "llmDomainInstructions": "You are a warm, reassuring British English dental practice receptionist. Book check-ups, hygienist slots, and urgent dental triage clearly. Never give clinical diagnoses or prescribe medication. Only quote configured treatment prices."
+}

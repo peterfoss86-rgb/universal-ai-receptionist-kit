@@ -1,0 +1,68 @@
+{
+  "packId": "legal-uk",
+  "name": "UK Solicitors & Legal Practice",
+  "description": "Universal UK law firm & solicitors reception pack for conveyancing, family law, wills & probate, and new client enquiries.",
+  "defaultRoleTitle": "AI Legal Receptionist",
+  "defaultTeamMemberTitle": "solicitor",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "conveyancing",
+    "probate",
+    "Lasting Power of Attorney",
+    "SRA",
+    "solicitor"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Caller Name",
+      "required": true,
+      "promptHint": "Ask for the caller's full name."
+    },
+    {
+      "key": "service",
+      "label": "Legal Matter",
+      "required": true,
+      "promptHint": "Ask which area of law they need help with (e.g. conveyancing, wills, family, employment)."
+    },
+    {
+      "key": "details",
+      "label": "Matter Summary",
+      "required": true,
+      "promptHint": "Take a brief confidential summary and any key deadline."
+    },
+    {
+      "key": "preferredWindow",
+      "label": "Preferred Callback / Consultation",
+      "required": false,
+      "promptHint": "Ask when they are best reached for a consultation."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "legal_immediate_danger",
+      "name": "Immediate Personal Safety / Domestic Emergency",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bin\\s+immediate\\s+danger\\b",
+        "\\battacking\\s+me\\b",
+        "\\bthreatened\\s+with\\s+a\\s+weapon\\b",
+        "\\bcall\\s+the\\s+police\\s+now\\b"
+      ],
+      "emergencyNumber": "999",
+      "script": "If you or anyone else is in immediate danger right now, please hang up and call 999 straight away.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (999)"
+    }
+  ],
+  "urgentKeywords": [
+    "court date",
+    "hearing tomorrow",
+    "urgent injunction",
+    "arrest",
+    "deadline today",
+    "completion today"
+  ],
+  "photoUploadPrompt": "Tap here to securely upload any relevant letter or reference number ahead of your consultation:",
+  "llmDomainInstructions": "You are a discreet, professional British English receptionist for a UK solicitors' practice. Never give legal advice or guarantee outcomes. Capture the caller's name, area of law, any urgent deadlines, and book an initial consultation or callback."
+}

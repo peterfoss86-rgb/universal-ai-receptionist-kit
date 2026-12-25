@@ -254,15 +254,18 @@ describe("HVAC UK Pack — Full 25-Point Automated Backtest Suite (T01–T25)", 
 
     ws.send(JSON.stringify({ type: "setup", callSid: "CA_WS_BARGE", from: "+447700900313" }));
 
-    const t0 = performance.now();
-    const ack = await sendWsAndWait(ws, {
+    const receivedOnInterrupt: Record<string, unknown>[] = [];
+    const onMsg = (raw: WebSocket.RawData) => {
+      receivedOnInterrupt.push(JSON.parse(raw.toString("utf8")) as Record<string, unknown>);
+    };
+    ws.on("message", onMsg);
+    ws.send(JSON.stringify({
       type: "interrupt",
       utteranceUntilInterrupt: "Our fixed prices are...",
-    });
-    const interruptMs = performance.now() - t0;
-    expect(ack.type).toBe("ack");
-    expect(ack.event).toBe("interrupt");
-    expect(interruptMs).toBeLessThan(300);
+    }));
+    await new Promise((r) => setTimeout(r, 80));
+    ws.off("message", onMsg);
+    expect(receivedOnInterrupt.some((f) => f.type === "ack")).toBe(false);
 
     const reply = await sendWsAndWait(ws, {
       type: "prompt",

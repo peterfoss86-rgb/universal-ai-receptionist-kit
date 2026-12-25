@@ -3,12 +3,16 @@ import crypto from "node:crypto";
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
 import type { WebSocketServer } from "ws";
 import { ConversationOrchestrator } from "../ai/orchestrator.js";
+import type { ClaudeConversationClient } from "../ai/claudeClient.js";
 import { ReceptionistStore } from "../dashboard/store.js";
 import { renderDashboardHtml } from "../dashboard/html.js";
 import { createCalendarAdapter, type CalendarAdapter } from "../integrations/calendar.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
 import { SmsService } from "../integrations/sms.js";
+import { TwilioTransferService } from "../integrations/twilioTransfer.js";
 import { CallModeManager } from "../routing/callModes.js";
+import { checkPostcodeServiceArea } from "../routing/postcodeRouter.js";
+import { importWebsiteKnowledge, type UrlImporterOptions } from "../setup/urlImporter.js";
 import { attachConversationRelayWs } from "./conversationRelay.js";
 import { buildTwilioSignedUrl, isValidTwilioSignature } from "./twilioSignature.js";
 import {
@@ -20,7 +24,17 @@ import {
   buildWarmTransferDecisionTwiml,
   buildWarmTransferWhisperTwiml,
 } from "./twiml.js";
-import type { ResolvedConfig, SpendStatus } from "../types/index.js";
+import type { ResolvedConfig, SpendStatus, UploadedPhotoRecord } from "../types/index.js";
+
+function escHtml(value: unknown): string {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+const MAX_PHOTO_BYTES = 2 * 1024 * 1024; // 2 MB
 
 export interface ReceptionistServerOptions {
   dryRun?: boolean;
@@ -29,6 +43,9 @@ export interface ReceptionistServerOptions {
   onSpendWarning?: (status: SpendStatus) => void;
   calendar?: CalendarAdapter;
   fsm?: FsmAdapter;
+  claudeClient?: ClaudeConversationClient;
+  transferService?: TwilioTransferService;
+  urlImporterOptions?: UrlImporterOptions;
 }
 
 export interface ReceptionistServerBundle {
@@ -41,6 +58,7 @@ export interface ReceptionistServerBundle {
   fsm: FsmAdapter;
   modeManager: CallModeManager;
   orchestrator: ConversationOrchestrator;
+  transferService: TwilioTransferService;
 }
 
 export function createReceptionistServer(
@@ -67,17 +85,19 @@ export function createReceptionistServer(
   const calendar = opts.calendar ?? createCalendarAdapter(config, { dryRun });
   const fsm = opts.fsm ?? createFsmAdapter(config, { dryRun });
   const modeManager = new CallModeManager();
+  const transferService = opts.transferService ?? new TwilioTransferService(config, { dryRun });
   const orchestrator = new ConversationOrchestrator({
     config,
     calendar,
     fsm,
     sms,
     store,
+    claudeClient: opts.claudeClient,
   });
 
   const app = express();
-  app.use(express.urlencoded({ extended: false }));
-  app.use(express.json());
+  app.use(express.urlencoded({ extended: false, limit: "3mb" }));
+  app.use(express.json({ limit: "3mb" }));
 
   // Twilio webhook signature validation (X-Twilio-Signature) on POST /twilio/*.
   // Enforced only when TWILIO_AUTH_TOKEN is configured, and bypassed under
@@ -106,7 +126,7 @@ export function createReceptionistServer(
   });
 
   // Admin / GDPR endpoints. Protected when ADMIN_API_TOKEN is set, and always
-  // locked in production if the token is missing. /health and /twilio/* stay open.
+  // locked in production if the token is missing. /health, /upload/*, and /twilio/* stay open.
   const adminPaths = [
     "/dashboard",
     "/api/calls",
@@ -114,6 +134,7 @@ export function createReceptionistServer(
     "/api/spend",
     "/api/sar",
     "/api/retention/purge",
+    "/api/setup",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -216,26 +237,58 @@ export function createReceptionistServer(
     );
   });
 
-  // 4. Warm Transfer Whisper & Decision (1 = accept, 2 = priority callback)
+  // 4. Warm Transfer Whisper & Decision (1 = accept & bridge, 2 / timeout = priority callback)
   app.post("/twilio/transfer/whisper", (req, res) => {
     const callerName = String(req.query.callerName ?? req.body?.callerName ?? "a caller");
     const postcode = req.query.postcode ? String(req.query.postcode) : undefined;
     const summary = String(req.query.summary ?? req.body?.summary ?? "Urgent enquiry");
+    const callSid = req.query.callSid ? String(req.query.callSid) : undefined;
+    const callerPhone = req.query.callerPhone ? String(req.query.callerPhone) : undefined;
+    const conference = req.query.conference ? String(req.query.conference) : undefined;
+
+    const decisionParams = new URLSearchParams();
+    if (callSid) decisionParams.set("callSid", callSid);
+    if (callerPhone) decisionParams.set("callerPhone", callerPhone);
+    if (conference) decisionParams.set("conference", conference);
+    const qs = decisionParams.toString();
+    const decisionUrl = `${config.publicBaseUrl}/twilio/transfer/decision${qs ? `?${qs}` : ""}`;
+
     res.type("text/xml").send(
       buildWarmTransferWhisperTwiml({
         companyName: config.companyName,
         callerName,
         postcode,
         summary,
-        decisionUrl: `${config.publicBaseUrl}/twilio/transfer/decision`,
+        decisionUrl,
       })
     );
   });
 
   app.post("/twilio/transfer/decision", async (req, res) => {
     const digits = req.body?.Digits ? String(req.body.Digits) : undefined;
-    const callerPhone = req.body?.From ? String(req.body.From) : undefined;
-    if (digits !== "1" && callerPhone) {
+    const callSid = req.query.callSid ? String(req.query.callSid) : undefined;
+    const callerPhone = req.query.callerPhone
+      ? String(req.query.callerPhone)
+      : req.body?.From
+        ? String(req.body.From)
+        : undefined;
+    const conferenceName = req.query.conference ? String(req.query.conference) : undefined;
+
+    const existing = callSid ? store.getCall(callSid) : undefined;
+    if (digits === "1") {
+      if (existing) {
+        existing.warmTransferStatus = "accepted";
+        store.upsertCall(existing);
+      }
+      res.type("text/xml").send(buildWarmTransferDecisionTwiml(digits, { conferenceName }));
+      return;
+    }
+
+    if (existing) {
+      existing.warmTransferStatus = "declined";
+      store.upsertCall(existing);
+    }
+    if (callerPhone) {
       await sms.sendSms({
         to: config.ownerMobile,
         body: `[URGENT CALLBACK NEEDED] Transfer declined/missed for ${callerPhone}. Please call back ASAP.`,
@@ -308,7 +361,204 @@ export function createReceptionistServer(
     res.json(result);
   });
 
-  // 8. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
+  // 8. Mobile-Friendly Caller Photo & Postcode/Address Upload Page
+  app.get("/upload/:callSid", (req, res) => {
+    const callSid = String(req.params.callSid ?? "").slice(0, 80);
+    const mode = req.query.mode === "postcode" ? "postcode" : "photo";
+    const promptText =
+      mode === "postcode"
+        ? "Pop your UK postcode and address below (and any helpful photo if you have one):"
+        : config.pack.photoUploadPrompt ??
+          "Upload a photo or helpful notes ahead of your appointment:";
+
+    const html = `<!doctype html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escHtml(config.companyName)} — Upload Photo &amp; Details</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 20px; background: #f5f7fa; color: #1a202c; }
+    .card { max-width: 480px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 22px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    p { color: #4a5568; font-size: 14px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
+    input[type="text"], textarea, input[type="file"] { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 8px; font-size: 15px; }
+    button { margin-top: 18px; width: 100%; padding: 12px; background: #2b6cb0; color: #fff; border: 0; border-radius: 8px; font-size: 16px; font-weight: 600; cursor: pointer; }
+    #status { margin-top: 12px; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escHtml(config.companyName)}</h1>
+    <p>${escHtml(promptText)}</p>
+    <form id="uploadForm" method="POST" action="/upload/${encodeURIComponent(callSid)}">
+      <label for="postcode">UK Postcode (optional)</label>
+      <input id="postcode" name="postcode" type="text" placeholder="e.g. TQ1 4AE" />
+      <label for="address">Street Address (optional)</label>
+      <input id="address" name="address" type="text" placeholder="e.g. 14 High Street" />
+      <label for="photo">Photo (optional, max 2 MB)</label>
+      <input id="photo" name="photo" type="file" accept="image/*" />
+      <label for="note">Extra Notes (optional)</label>
+      <textarea id="note" name="note" rows="3" placeholder="Fault code, boiler model, or access info"></textarea>
+      <button type="submit">Send to ${escHtml(config.ownerName)}</button>
+      <div id="status"></div>
+    </form>
+  </div>
+  <script>
+    const form = document.getElementById("uploadForm");
+    const status = document.getElementById("status");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      status.textContent = "Uploading...";
+      const fileInput = document.getElementById("photo");
+      const file = fileInput.files && fileInput.files[0];
+      let dataBase64, filename, mimeType;
+      if (file) {
+        if (file.size > 2 * 1024 * 1024) {
+          status.textContent = "Photo is over 2 MB — please choose a smaller image.";
+          return;
+        }
+        filename = file.name;
+        mimeType = file.type || "image/jpeg";
+        dataBase64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || "").split(",")[1] || "");
+          reader.onerror = reject;
+          reader.readAsDataURL(file);
+        });
+      }
+      const res = await fetch(form.action, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          postcode: document.getElementById("postcode").value,
+          address: document.getElementById("address").value,
+          note: document.getElementById("note").value,
+          filename,
+          mimeType,
+          dataBase64,
+        }),
+      });
+      const json = await res.json();
+      status.textContent = res.ok ? "Thanks! Your details have been attached to your job." : (json.error || "Upload failed");
+    });
+  </script>
+</body>
+</html>`;
+    res.type("text/html").send(html);
+  });
+
+  app.post("/upload/:callSid", (req, res) => {
+    const callSid = String(req.params.callSid ?? "").trim();
+    if (!callSid || callSid.length > 100) {
+      res.status(400).json({ error: "Invalid callSid" });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      filename?: string;
+      mimeType?: string;
+      dataBase64?: string;
+      note?: string;
+      postcode?: string;
+      address?: string;
+    };
+
+    let photoRecord: UploadedPhotoRecord | undefined;
+    if (body.dataBase64 || body.filename) {
+      const mimeType = String(body.mimeType ?? "image/jpeg").trim().toLowerCase();
+      if (!mimeType.startsWith("image/")) {
+        res.status(400).json({ error: "Only image uploads are supported" });
+        return;
+      }
+      const cleanB64 = String(body.dataBase64 ?? "").replace(/^data:[^;]+;base64,/, "").trim();
+      const approxBytes = Math.floor((cleanB64.length * 3) / 4);
+      if (approxBytes > MAX_PHOTO_BYTES) {
+        res.status(413).json({ error: "Image exceeds 2 MB limit" });
+        return;
+      }
+      const safeName = String(body.filename ?? "upload.jpg").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+      photoRecord = {
+        id: `photo_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        filename: safeName,
+        mimeType,
+        sizeBytes: approxBytes,
+        uploadedAt: nowProvider().toISOString(),
+        note: body.note ? String(body.note).slice(0, 300) : undefined,
+        // Store compact preview only when small (<64KB) so store stays lightweight
+        dataUrlPreview: approxBytes <= 65536 && cleanB64 ? `data:${mimeType};base64,${cleanB64}` : undefined,
+      };
+    }
+
+    let record = store.getCall(callSid);
+    if (!record) {
+      record = {
+        callSid,
+        callerPhone: "unknown",
+        startedAt: nowProvider().toISOString(),
+        durationSeconds: 0,
+        category: "Callback Needed",
+        safetyAlerts: [],
+        extractedFields: {},
+        booked: false,
+        transcript: [],
+        smsSentIds: [],
+        fsmSynced: false,
+        estimatedCostGbp: 0,
+      };
+    }
+
+    if (photoRecord) {
+      record.uploadedPhotos = [...(record.uploadedPhotos ?? []), photoRecord];
+    }
+
+    if (body.postcode && String(body.postcode).trim()) {
+      const pc = checkPostcodeServiceArea(String(body.postcode).trim(), config.postcodeRouting);
+      if (pc.normalisedPostcode) {
+        record.postcode = pc.normalisedPostcode;
+        record.postcodeZone = pc.zone;
+        record.extractedFields.postcode = pc.normalisedPostcode;
+      }
+    }
+
+    if (body.address && String(body.address).trim()) {
+      record.extractedFields.address = String(body.address).trim().slice(0, 160);
+    }
+
+    if (body.note && String(body.note).trim()) {
+      record.extractedFields.uploadNote = String(body.note).trim().slice(0, 300);
+    }
+
+    store.upsertCall(record);
+    res.json({
+      ok: true,
+      callSid,
+      photoCount: record.uploadedPhotos?.length ?? 0,
+      postcode: record.postcode ?? null,
+      address: record.extractedFields.address ?? null,
+      photo: photoRecord ?? null,
+    });
+  });
+
+  // 9. 1-Click Website URL Knowledge Importer (Admin-only, SSRF-protected, Draft-only)
+  app.post("/api/setup/import-url", async (req, res) => {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl) {
+      res.status(400).json({ error: "Missing 'url' in request body" });
+      return;
+    }
+
+    try {
+      const draft = await importWebsiteKnowledge(rawUrl, opts.urlImporterOptions);
+      res.json(draft);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to import website";
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // 10. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
   app.get("/api/calls", (req, res) => {
     const category = req.query.category ? String(req.query.category) : undefined;
     res.json({ calls: store.listCalls(category) });
@@ -334,7 +584,7 @@ export function createReceptionistServer(
     res.json(store.runRetentionPurge(nowProvider().getTime()));
   });
 
-  // 9. Read-Only Mobile-Friendly Buyer Dashboard
+  // 11. Read-Only Mobile-Friendly Buyer Dashboard
   app.get("/dashboard", (_req, res) => {
     const html = renderDashboardHtml({
       config,
@@ -351,6 +601,7 @@ export function createReceptionistServer(
     config,
     orchestrator,
     modeManager,
+    transferService,
   });
 
   return {
@@ -363,5 +614,6 @@ export function createReceptionistServer(
     fsm,
     modeManager,
     orchestrator,
+    transferService,
   };
 }

@@ -1,6 +1,7 @@
 import type { Server as HttpServer } from "node:http";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ConversationOrchestrator, CallSession } from "../ai/orchestrator.js";
+import type { TwilioTransferService } from "../integrations/twilioTransfer.js";
 import type { CallModeManager } from "../routing/callModes.js";
 import type { ResolvedConfig } from "../types/index.js";
 
@@ -21,6 +22,7 @@ export function attachConversationRelayWs(params: {
   config: ResolvedConfig;
   orchestrator: ConversationOrchestrator;
   modeManager: CallModeManager;
+  transferService?: TwilioTransferService;
   path?: string;
 }): WebSocketServer {
   const wss = new WebSocketServer({
@@ -72,6 +74,8 @@ export function attachConversationRelayWs(params: {
       }
 
       if (msg.type === "interrupt") {
+        // Twilio ConversationRelay does NOT accept outbound type: "ack" frames;
+        // simply record the barge-in interruption in session/transcript.
         if (session) {
           session.lastInterrupted = true;
           session.record.transcript.push({
@@ -81,8 +85,6 @@ export function attachConversationRelayWs(params: {
             interrupted: true,
           });
         }
-        // Acknowledge interrupt immediately so Twilio stops TTS cleanly (<300ms)
-        safeSend({ type: "ack", event: "interrupt" });
         return;
       }
 
@@ -129,6 +131,29 @@ export function attachConversationRelayWs(params: {
           token: outcome.spokenText,
           last: true,
         });
+
+        if (outcome.triggerWarmTransfer && params.transferService) {
+          const summary =
+            (typeof outcome.handoffData?.summary === "string" && outcome.handoffData.summary) ||
+            session.record.extractedFields.issue ||
+            session.record.serviceRequested ||
+            "Urgent enquiry";
+          const transferRes = await params.transferService.initiateWarmTransfer({
+            callSid: session.callSid,
+            callerPhone: session.callerPhone,
+            callerName: session.record.callerName,
+            postcode: session.record.postcode,
+            summary,
+          });
+          session.record.warmTransferStatus = transferRes.status;
+          if (!transferRes.ok) {
+            safeSend({
+              type: "text",
+              token: `I couldn't reach ${params.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`,
+              last: true,
+            });
+          }
+        }
 
         if (outcome.endCall) {
           if (!finalised) {

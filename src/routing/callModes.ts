@@ -141,6 +141,16 @@ export class CallModeManager {
     if (opts.spendCapReached) {
       return "failover_only";
     }
+    const envOverride = (process.env.CALL_MODE_OVERRIDE ?? "").trim().toLowerCase();
+    if (envOverride === "ai_first" || envOverride === "direct_ai_override") {
+      return "direct_ai_override";
+    }
+    if (envOverride === "overflow") {
+      return "overflow";
+    }
+    if (envOverride === "out_of_hours") {
+      return "out_of_hours";
+    }
     const now = opts.now ?? new Date();
     const override = this.getOverrideState(now.getTime());
     if (override.active) {

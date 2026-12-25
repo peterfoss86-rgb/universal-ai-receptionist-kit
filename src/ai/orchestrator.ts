@@ -1,11 +1,16 @@
 import { detectSpamOrSalesCall, runSafetyTriage } from "../triage/safetyTriage.js";
 import { checkPostcodeServiceArea } from "../routing/postcodeRouter.js";
+import {
+  createDefaultClaudeClient,
+  type ClaudeConversationClient,
+} from "./claudeClient.js";
 import type { CalendarAdapter } from "../integrations/calendar.js";
 import type { FsmAdapter } from "../integrations/fsm.js";
 import type { SmsService } from "../integrations/sms.js";
 import type { ReceptionistStore } from "../dashboard/store.js";
 import type {
-  CallCategory,
+  AngerLevel,
+  AskedField,
   CallOperatingMode,
   CallRecord,
   ResolvedConfig,
@@ -31,6 +36,171 @@ export interface CallSession {
   safetyBlocked: boolean;
   warmTransferRequested: boolean;
   outOfHoursQuiet: boolean;
+  lastAskedField: AskedField;
+  postcodeAttempts: number;
+  postcodeSmsFallbackSent: boolean;
+}
+
+const NON_NAME_WORDS = new Set([
+  "fine",
+  "okay",
+  "ok",
+  "yes",
+  "no",
+  "yeah",
+  "yep",
+  "nope",
+  "nah",
+  "sure",
+  "thanks",
+  "thank",
+  "please",
+  "test",
+  "testing",
+  "hello",
+  "hi",
+  "hey",
+  "good",
+  "great",
+  "alright",
+  "right",
+  "calling",
+  "looking",
+  "having",
+  "booking",
+  "trying",
+  "asking",
+  "boiler",
+  "heating",
+  "pipe",
+  "leak",
+  "leaking",
+  "emergency",
+  "urgent",
+  "broken",
+  "cold",
+  "hot",
+  "water",
+  "gas",
+  "sorry",
+  "nothing",
+  "none",
+  "cancel",
+  "stop",
+  "wait",
+  "hold",
+  "mate",
+  "cheers",
+  "bye",
+  "goodbye",
+  "today",
+  "tomorrow",
+  "now",
+  "later",
+  "morning",
+  "afternoon",
+  "evening",
+  "here",
+  "there",
+  "that",
+  "this",
+  "what",
+  "why",
+  "how",
+  "who",
+  "where",
+  "when",
+  "just",
+  "really",
+  "very",
+  "actually",
+  "not",
+  "working",
+  "problem",
+  "issue",
+  "help",
+  "service",
+  "quote",
+  "price",
+  "cost",
+  "postcode",
+  "address",
+  "ridiculous",
+  "furious",
+  "livid",
+  "angry",
+  "frustrated",
+  "annoyed",
+  "upset",
+  "freezing",
+  "useless",
+  "terrible",
+  "awful",
+  "horrible",
+  "unacceptable",
+  "disgusting",
+  "bad",
+  "worse",
+  "worst",
+  "crazy",
+  "mad",
+  "insane",
+  "impossible",
+  "still",
+  "already",
+  "about",
+  "from",
+  "with",
+  "for",
+  "the",
+  "my",
+  "in",
+  "on",
+  "at",
+]);
+
+function formatNameCandidate(raw: string): string | undefined {
+  const words = raw
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0 || words.length > 3) return undefined;
+
+  for (const w of words) {
+    if (!/^[A-Za-z][A-Za-z'\-]{1,24}$/.test(w)) return undefined;
+    if (NON_NAME_WORDS.has(w.toLowerCase())) return undefined;
+  }
+
+  return words
+    .map((w) =>
+      w
+        .split(/(['\-])/)
+        .map((part) =>
+          part === "'" || part === "-"
+            ? part
+            : part.charAt(0).toUpperCase() + part.slice(1).toLowerCase()
+        )
+        .join("")
+    )
+    .join(" ");
+}
+
+function detectRuleBasedAnger(text: string): AngerLevel {
+  if (
+    /\b(?:ridiculous|furious|livid|useless|terrible|disgusting|unacceptable|fed\s+up|sick\s+of|bloody|fucking|pissed\s+off|speak\s+to\s+(?:a\s+real\s+person|the\s+manager|the\s+owner)|kept\s+repeating|waste\s+of\s+time)\b/i.test(
+      text
+    )
+  ) {
+    return "angry";
+  }
+  if (
+    /\b(?:frustrated|annoyed|freezing|waiting\s+(?:all\s+day|for\s+hours|ages)|oh\s+my\s+god|come\s+on|already\s+told\s+you)\b/i.test(
+      text
+    )
+  ) {
+    return "frustrated";
+  }
+  return "calm";
 }
 
 export class ConversationOrchestrator {
@@ -39,6 +209,7 @@ export class ConversationOrchestrator {
   private readonly fsm: FsmAdapter;
   private readonly sms: SmsService;
   private readonly store: ReceptionistStore;
+  private readonly claudeClient?: ClaudeConversationClient;
 
   constructor(deps: {
     config: ResolvedConfig;
@@ -46,12 +217,14 @@ export class ConversationOrchestrator {
     fsm: FsmAdapter;
     sms: SmsService;
     store: ReceptionistStore;
+    claudeClient?: ClaudeConversationClient;
   }) {
     this.config = deps.config;
     this.calendar = deps.calendar;
     this.fsm = deps.fsm;
     this.sms = deps.sms;
     this.store = deps.store;
+    this.claudeClient = deps.claudeClient ?? createDefaultClaudeClient();
   }
 
   createSession(params: {
@@ -79,6 +252,7 @@ export class ConversationOrchestrator {
       smsSentIds: [],
       fsmSynced: false,
       estimatedCostGbp: 0,
+      angerLevel: "calm",
     };
 
     this.store.upsertCall(record);
@@ -94,6 +268,9 @@ export class ConversationOrchestrator {
       safetyBlocked: false,
       warmTransferRequested: false,
       outOfHoursQuiet: params.operatingMode === "out_of_hours",
+      lastAskedField: null,
+      postcodeAttempts: 0,
+      postcodeSmsFallbackSent: false,
     };
   }
 
@@ -114,17 +291,21 @@ export class ConversationOrchestrator {
         return svc;
       }
     }
-    // Common synonyms
+    // Common UK trade & business synonyms
     if (/\bcp\s*12\b|landlord\s+(?:gas|safety)/i.test(text)) {
       return this.config.services.find((s) => s.id === "cp12");
     }
     if (/\bboiler\s+service\b|annual\s+service/i.test(text)) {
       return this.config.services.find((s) => s.id === "boiler-service");
     }
-    if (/\b(?:breakdown|no\s+heating|fault\s+code|not\s+working)\b/i.test(text)) {
+    if (
+      /\b(?:breakdown|no\s+heating|no\s+hot\s+water|fault\s+code|not\s+working|switching\s+on\s+and\s+off|cycling\s+on\s+and\s+off|playing\s+up|rads?\s+(?:are\s+)?(?:stone\s+)?cold|radiators?\s+(?:are\s+)?(?:stone\s+)?cold)\b/i.test(
+        text
+      )
+    ) {
       return this.config.services.find((s) => s.id === "boiler-breakdown");
     }
-    if (/\bburst\s+pipe\b|leak/i.test(text)) {
+    if (/\bburst\s+pipe\b|leak|stopcock/i.test(text)) {
       return this.config.services.find((s) => s.id === "burst-pipe");
     }
     if (/\bend\s+of\s+tenancy\b/i.test(text)) {
@@ -139,21 +320,45 @@ export class ConversationOrchestrator {
     return undefined;
   }
 
-  private extractName(text: string): string | undefined {
-    const match = text.match(
-      /\b(?:my\s+name\s+is|this\s+is|it's|i'm|i\s+am)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)\b/i
-    );
-    if (!match) return undefined;
-    const candidate = match[1].trim();
-    const stopWords = new Set(["Calling", "Looking", "Having", "Booking", "Trying", "Asking"]);
-    const firstWord = candidate.split(" ")[0];
-    if (stopWords.has(firstWord.charAt(0).toUpperCase() + firstWord.slice(1).toLowerCase())) {
-      return undefined;
+  extractName(text: string, lastAskedField: AskedField = null): string | undefined {
+    // 1. Explicit intro phrases ("my name is ...", "this is ...", "it's ...", "i'm ...", "call me ...")
+    const explicitRegex =
+      /\b(?:my\s+name\s+is|name's|names|this\s+is|it's|its|i'm|im|i\s+am|call\s+me)\s+([A-Za-z][A-Za-z'\-]+(?:\s+[A-Za-z][A-Za-z'\-]+){0,2})\b/gi;
+    for (const explicitMatch of text.matchAll(explicitRegex)) {
+      const words = explicitMatch[1].trim().split(/\s+/);
+      // Trim trailing prepositions/stop words (e.g. "I'm Peter Foss in TQ1" -> "Peter Foss")
+      while (words.length > 0 && NON_NAME_WORDS.has(words[words.length - 1].toLowerCase())) {
+        words.pop();
+      }
+      const formatted = formatNameCandidate(words.join(" "));
+      if (formatted) return formatted;
     }
-    return candidate
-      .split(" ")
-      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-      .join(" ");
+
+    // 2. Bare-name capture when we specifically just asked for the caller's name
+    if (lastAskedField === "callerName") {
+      // Strip leading exclamations/fillers & trailing politeness/punctuation
+      let cleaned = text
+        .replace(/[!?,.;:]+/g, " ")
+        .replace(
+          /^\s*(?:oh\s+my\s+god|oh\s+god|for\s+god'?s\s+sake|jesus|christ|bloody\s+hell|um+|uh+|er+|erm+|well|actually|yeah|yes|hi|hello|hey|right|so|sure|okay|ok|it'?s|i'?m|i\s+am|my\s+name\s+is|name\s+is|this\s+is|call\s+me)\b\s*/gi,
+          ""
+        )
+        // Run twice in case caller said e.g. "Oh my god, yeah, Peter Foss"
+        .replace(
+          /^\s*(?:oh\s+my\s+god|oh\s+god|um+|uh+|er+|erm+|well|actually|yeah|yes|hi|hello|hey|right|so|sure|okay|ok|it'?s|i'?m|i\s+am|my\s+name\s+is|name\s+is|this\s+is|call\s+me)\b\s*/gi,
+          ""
+        )
+        .replace(/\s+(?:speaking|here|please|thanks|thank\s+you|mate)\s*$/i, "")
+        .trim();
+
+      // Reject anything containing digits (likely a postcode or phone number)
+      if (!/\d/.test(cleaned)) {
+        const formatted = formatNameCandidate(cleaned);
+        if (formatted) return formatted;
+      }
+    }
+
+    return undefined;
   }
 
   private extractAddress(text: string): string | undefined {
@@ -170,6 +375,79 @@ export class ConversationOrchestrator {
       return new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
     }
     return undefined;
+  }
+
+  private inferNextAskedField(session: CallSession): AskedField {
+    if (this.config.postcodeRouting.enabled && !session.record.postcode) {
+      return "postcode";
+    }
+    if (!session.record.callerName) {
+      return "callerName";
+    }
+    if (!session.record.booked) {
+      return "slot";
+    }
+    return null;
+  }
+
+  private async executeBooking(
+    session: CallSession,
+    opts: { matchedService?: ServiceOffering; requestedDateYmd?: string }
+  ): Promise<{ booked: boolean; label?: string; serviceName?: string; priceText?: string }> {
+    const service = opts.matchedService ?? this.config.services[0];
+    const serviceName = session.record.serviceRequested ?? service?.name ?? "Appointment";
+    const duration = service?.durationMinutes ?? this.config.calendar.defaultSlotMinutes;
+    const targetDate =
+      opts.requestedDateYmd ??
+      new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    if (slots.length === 0) return { booked: false };
+
+    const chosen = slots[0];
+    const booked = await this.calendar.bookSlot({
+      callerName: session.record.callerName ?? "Caller",
+      callerPhone: session.callerPhone,
+      serviceName,
+      postcode: session.record.postcode,
+      address: session.record.extractedFields.address,
+      startIso: chosen.startIso,
+      durationMinutes: duration,
+      notes: session.record.extractedFields.issue ?? session.record.extractedFields.details,
+    });
+
+    if (!booked.ok) return { booked: false };
+
+    session.record.booked = true;
+    session.record.bookingId = booked.booking.bookingId;
+    session.record.serviceRequested = serviceName;
+    session.record.category = "Booked";
+
+    const confirmSms = await this.sms.sendBookingConfirmation({
+      callerPhone: session.callerPhone,
+      slot: chosen.label,
+      address:
+        [session.record.extractedFields.address, session.record.postcode]
+          .filter(Boolean)
+          .join(", ") || "your address",
+      service: serviceName,
+    });
+    session.record.smsSentIds.push(confirmSms.id);
+
+    const photoSms = await this.sms.sendPhotoUploadInvite({
+      callerPhone: session.callerPhone,
+      callSid: session.callSid,
+    });
+    session.record.smsSentIds.push(photoSms.id);
+
+    const priceText =
+      service?.fixedPriceGbp !== undefined
+        ? service.fixedPriceGbp === 0
+          ? ` (${service.priceNote ?? "free quote"})`
+          : ` at £${service.fixedPriceGbp}`
+        : "";
+
+    return { booked: true, label: chosen.label, serviceName, priceText };
   }
 
   async handleCallerTurn(session: CallSession, utterance: string): Promise<TurnOutcome> {
@@ -249,8 +527,8 @@ export class ConversationOrchestrator {
       };
     }
 
-    // 3. EXTRACT STRUCTURED FIELDS (NAME, ADDRESS, SERVICE, POSTCODE)
-    const maybeName = this.extractName(utterance);
+    // 3. EXTRACT STRUCTURED FIELDS (NAME, ADDRESS, SERVICE)
+    const maybeName = this.extractName(utterance, session.lastAskedField);
     if (maybeName) {
       session.record.callerName = maybeName;
       session.record.extractedFields.callerName = maybeName;
@@ -267,24 +545,39 @@ export class ConversationOrchestrator {
       session.record.extractedFields.service = matchedService.name;
     }
 
-    if (!session.record.extractedFields.issue && utterance.length > 10) {
+    if (!session.record.extractedFields.issue && utterance.length > 10 && session.lastAskedField !== "callerName" && session.lastAskedField !== "postcode") {
       session.record.extractedFields.issue = utterance;
       session.record.extractedFields.details = utterance;
+    }
+
+    // Track anger/frustration signal in deterministic mode too
+    const ruleAnger = detectRuleBasedAnger(utterance);
+    if (ruleAnger === "angry" || (ruleAnger === "frustrated" && session.record.angerLevel !== "angry")) {
+      session.record.angerLevel = ruleAnger;
+      session.record.sentiment = ruleAnger;
+      session.record.deescalationTriggered = true;
     }
 
     // 4. POSTCODE VALIDATION & SERVICE-AREA ROUTING (WHEN ENABLED)
     const looksLikePostcodeAttempt =
       this.config.postcodeRouting.enabled &&
-      (/postcode|post code|tango|quebec|alpha|bravo|charlie|delta|echo/i.test(utterance) ||
+      (session.lastAskedField === "postcode" ||
+        /postcode|post code|tango|quebec|alpha|bravo|charlie|delta|echo/i.test(utterance) ||
         /\b[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\b/i.test(utterance) ||
         /\b[A-Z]\s+[A-Z]\s+\d/i.test(utterance));
 
-    if (looksLikePostcodeAttempt) {
+    let justCapturedCorePostcode: string | undefined;
+
+    if (looksLikePostcodeAttempt && !session.record.postcode) {
       const pcResult = checkPostcodeServiceArea(utterance, this.config.postcodeRouting);
       session.record.postcodeZone = pcResult.zone;
       if (pcResult.normalisedPostcode) {
         session.record.postcode = pcResult.normalisedPostcode;
         session.record.extractedFields.postcode = pcResult.normalisedPostcode;
+        session.postcodeAttempts = 0;
+        if (pcResult.zone === "core") {
+          justCapturedCorePostcode = pcResult.normalisedPostcode;
+        }
       }
 
       if (pcResult.zone === "out_of_area") {
@@ -306,20 +599,42 @@ export class ConversationOrchestrator {
         };
       }
 
-      if (pcResult.zone === "invalid") {
+      if (pcResult.zone === "invalid" && !this.claudeClient?.isConfigured()) {
+        session.postcodeAttempts += 1;
+        let spokenText: string;
+        if (session.postcodeAttempts >= 2 && !session.postcodeSmsFallbackSent) {
+          session.postcodeSmsFallbackSent = true;
+          const uploadUrl = `${this.config.publicBaseUrl}/upload/${encodeURIComponent(session.callSid)}?mode=postcode`;
+          const fallbackSms = await this.sms.sendSms({
+            to: session.callerPhone,
+            body: `${this.config.companyName}: Tap here to enter your postcode or address quickly: ${uploadUrl}`,
+            purpose: "caller_photo_link",
+          });
+          session.record.smsSentIds.push(fallbackSms.id);
+          spokenText = session.record.callerName
+            ? `Sorry, the line's making that postcode tricky to catch — I've just texted you a quick link where you can tap in your postcode. Would you like me to arrange our next available slot for you?`
+            : `Sorry, the line's making that postcode tricky to catch — I've just texted you a quick link where you can tap in your postcode. In the meantime, could I take your name please?`;
+          session.lastAskedField = session.record.callerName ? "slot" : "callerName";
+        } else {
+          spokenText =
+            "Sorry, I didn't quite catch that postcode — could you spell the letters and numbers slowly for me?";
+          session.lastAskedField = "postcode";
+        }
+
         const latencyMs = Math.round(performance.now() - t0);
         session.record.transcript.push({
           speaker: "ai",
-          text: pcResult.message,
+          text: spokenText,
           timestamp: new Date().toISOString(),
           latencyMs,
         });
         this.store.upsertCall(session.record);
-        return { spokenText: pcResult.message, endCall: false, latencyMs };
+        return { spokenText, endCall: false, latencyMs };
       }
 
       // If extended zone, disclose surcharge clearly before booking
-      if (pcResult.zone === "extended") {
+      if (pcResult.zone === "extended" && !this.claudeClient?.isConfigured()) {
+        session.lastAskedField = session.record.callerName ? "slot" : "callerName";
         const latencyMs = Math.round(performance.now() - t0);
         session.record.transcript.push({
           speaker: "ai",
@@ -332,7 +647,143 @@ export class ConversationOrchestrator {
       }
     }
 
-    // 5. LEVEL 1 URGENT ESCALATION & WARM TRANSFER
+    // 5. ANTHROPIC CLAUDE UK CONVERSATION BRAIN (WHEN CONFIGURED)
+    if (this.claudeClient?.isConfigured()) {
+      const tomorrowYmd = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+      const availableSlots = await this.calendar
+        .listAvailableSlots(tomorrowYmd, this.config.calendar.defaultSlotMinutes)
+        .catch(() => []);
+
+      const claudeResult = await this.claudeClient.generateTurn({
+        config: this.config,
+        utterance,
+        record: session.record,
+        lastAskedField: session.lastAskedField,
+        returningCaller: session.returningCaller,
+        availableSlots,
+      });
+
+      if (claudeResult) {
+        // Merge validated extracted fields from Claude
+        if (claudeResult.extractedFields.callerName) {
+          const safeName = formatNameCandidate(claudeResult.extractedFields.callerName);
+          if (safeName) {
+            session.record.callerName = safeName;
+            session.record.extractedFields.callerName = safeName;
+          }
+        }
+        if (claudeResult.extractedFields.address) {
+          session.record.extractedFields.address = claudeResult.extractedFields.address;
+        }
+        if (claudeResult.extractedFields.service) {
+          const matched = this.matchService(claudeResult.extractedFields.service);
+          session.record.serviceRequested = matched?.name ?? claudeResult.extractedFields.service;
+          session.record.extractedFields.service = session.record.serviceRequested;
+        }
+        if (claudeResult.extractedFields.issue) {
+          session.record.extractedFields.issue = claudeResult.extractedFields.issue;
+          session.record.extractedFields.details = claudeResult.extractedFields.issue;
+        }
+        if (claudeResult.extractedFields.postcode && !session.record.postcode && this.config.postcodeRouting.enabled) {
+          const pcCheck = checkPostcodeServiceArea(
+            claudeResult.extractedFields.postcode,
+            this.config.postcodeRouting
+          );
+          if (pcCheck.normalisedPostcode) {
+            session.record.postcode = pcCheck.normalisedPostcode;
+            session.record.postcodeZone = pcCheck.zone;
+            session.record.extractedFields.postcode = pcCheck.normalisedPostcode;
+            if (pcCheck.zone === "out_of_area") {
+              session.record.category = "Out of Area";
+              session.record.unbookedReason = `Out of service area (${pcCheck.normalisedPostcode})`;
+              const latencyMs = Math.round(performance.now() - t0);
+              session.record.transcript.push({
+                speaker: "ai",
+                text: pcCheck.message,
+                timestamp: new Date().toISOString(),
+                latencyMs,
+              });
+              this.store.upsertCall(session.record);
+              return {
+                spokenText: pcCheck.message,
+                endCall: true,
+                handoffData: { reason: "out_of_area", postcode: pcCheck.normalisedPostcode },
+                latencyMs,
+              };
+            }
+          }
+        }
+
+        // Sentiment & angry-caller tracking
+        session.record.sentiment = claudeResult.sentiment;
+        if (
+          claudeResult.angerLevel === "angry" ||
+          (claudeResult.angerLevel === "frustrated" && session.record.angerLevel !== "angry")
+        ) {
+          session.record.angerLevel = claudeResult.angerLevel;
+          session.record.deescalationTriggered = true;
+        }
+
+        // Execute real booking if Claude signals readyToBook and postcode rule satisfied
+        const hasPostcodeIfRequired =
+          !this.config.postcodeRouting.enabled || Boolean(session.record.postcode);
+        if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
+          await this.executeBooking(session, {
+            matchedService: matchedService ?? this.matchService(session.record.serviceRequested ?? ""),
+            requestedDateYmd:
+              claudeResult.extractedFields.preferredDate ?? this.extractRequestedDateYmd(utterance),
+          });
+        }
+
+        const shouldWarmTransfer =
+          (claudeResult.triggerWarmTransfer || triage.severity === "level1_urgent") &&
+          !session.warmTransferRequested;
+        if (shouldWarmTransfer) {
+          session.record.category = "Urgent";
+          session.warmTransferRequested = true;
+        }
+
+        session.lastAskedField =
+          claudeResult.nextAskedField !== undefined
+            ? claudeResult.nextAskedField
+            : this.inferNextAskedField(session);
+
+        const latencyMs = Math.round(performance.now() - t0);
+        session.record.transcript.push({
+          speaker: "ai",
+          text: claudeResult.spokenText,
+          timestamp: new Date().toISOString(),
+          latencyMs,
+        });
+        this.store.upsertCall(session.record);
+
+        return {
+          spokenText: claudeResult.spokenText,
+          endCall: claudeResult.endCall,
+          triggerWarmTransfer: shouldWarmTransfer || undefined,
+          handoffData: shouldWarmTransfer
+            ? {
+                reason:
+                  session.record.angerLevel === "angry"
+                    ? "angry_caller_escalation"
+                    : "level1_urgent",
+                callerName: session.record.callerName,
+                postcode: session.record.postcode,
+                summary:
+                  session.record.extractedFields.issue ??
+                  session.record.serviceRequested ??
+                  "Urgent enquiry",
+              }
+            : claudeResult.endCall
+              ? { reason: claudeResult.intent }
+              : undefined,
+          latencyMs,
+        };
+      }
+      // If Claude returns null (timeout/error), fall straight through to the rule-based engine!
+    }
+
+    // 6. LEVEL 1 URGENT ESCALATION & WARM TRANSFER (RULE-BASED FALLBACK)
     if (triage.severity === "level1_urgent" && !session.warmTransferRequested) {
       session.record.category = "Urgent";
       session.warmTransferRequested = true;
@@ -360,12 +811,44 @@ export class ConversationOrchestrator {
         spokenText,
         endCall: false,
         triggerWarmTransfer: true,
-        handoffData: { reason: "level1_urgent", callerName: session.record.callerName, postcode: session.record.postcode },
+        handoffData: {
+          reason: "level1_urgent",
+          callerName: session.record.callerName,
+          postcode: session.record.postcode,
+          summary: session.record.extractedFields.issue ?? "Urgent enquiry",
+        },
         latencyMs,
       };
     }
 
-    // 6. RESCHEDULE REQUEST FOR RETURNING CALLER
+    // 7. ANGRY CALLER DE-ESCALATION (RULE-BASED FALLBACK)
+    if (ruleAnger === "angry" && !session.warmTransferRequested) {
+      session.record.category = "Urgent";
+      session.warmTransferRequested = true;
+      const spokenText = `I'm really sorry you're dealing with that — let's get this sorted for you right away. I'm trying ${this.config.ownerName} now for a priority live transfer, or if they can't pick up I'll make sure they call you back straight away.`;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return {
+        spokenText,
+        endCall: false,
+        triggerWarmTransfer: true,
+        handoffData: {
+          reason: "angry_caller_escalation",
+          callerName: session.record.callerName,
+          postcode: session.record.postcode,
+          summary: session.record.extractedFields.issue ?? "Frustrated caller requesting priority help",
+        },
+        latencyMs,
+      };
+    }
+
+    // 8. RESCHEDULE REQUEST FOR RETURNING CALLER
     if (/\breschedule\b|\bmove\s+my\s+(?:booking|appointment)\b/i.test(utterance)) {
       const existingBookings = await this.calendar.getBookingsForCaller(session.callerPhone);
       if (existingBookings.length > 0) {
@@ -387,6 +870,7 @@ export class ConversationOrchestrator {
             session.record.booked = true;
             session.record.bookingId = rescheduled.booking.bookingId;
             session.record.category = "Booked";
+            session.lastAskedField = null;
             const spokenText = `No problem, I've rescheduled your ${rescheduled.booking.serviceName} to ${slots[0].label}. I'll text you the updated confirmation now.`;
             const latencyMs = Math.round(performance.now() - t0);
             session.record.transcript.push({
@@ -402,7 +886,7 @@ export class ConversationOrchestrator {
       }
     }
 
-    // 7. BOOKING CONFIRMATION FLOW (WHEN CALLER ASKS TO BOOK OR CONFIRMS SLOT)
+    // 9. BOOKING CONFIRMATION FLOW (WHEN CALLER ASKS TO BOOK OR CONFIRMS SLOT)
     const wantsBooking = /\b(?:book|slot|appointment|tomorrow|schedule|yes\s+please|go\s+ahead|confirm)\b/i.test(
       utterance
     );
@@ -410,71 +894,27 @@ export class ConversationOrchestrator {
       !this.config.postcodeRouting.enabled || Boolean(session.record.postcode);
 
     if (wantsBooking && hasPostcodeIfRequired) {
-      const service = matchedService ?? this.config.services[0];
-      const serviceName = session.record.serviceRequested ?? service?.name ?? "Appointment";
-      const duration = service?.durationMinutes ?? this.config.calendar.defaultSlotMinutes;
-      const targetDate =
-        this.extractRequestedDateYmd(utterance) ??
-        new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+      const bookRes = await this.executeBooking(session, {
+        matchedService,
+        requestedDateYmd: this.extractRequestedDateYmd(utterance),
+      });
 
-      const slots = await this.calendar.listAvailableSlots(targetDate, duration);
-      if (slots.length > 0) {
-        const chosen = slots[0];
-        const booked = await this.calendar.bookSlot({
-          callerName: session.record.callerName ?? "Caller",
-          callerPhone: session.callerPhone,
-          serviceName,
-          postcode: session.record.postcode,
-          address: session.record.extractedFields.address,
-          startIso: chosen.startIso,
-          durationMinutes: duration,
-          notes: session.record.extractedFields.issue ?? session.record.extractedFields.details,
+      if (bookRes.booked && bookRes.label) {
+        session.lastAskedField = null;
+        const spokenText = `That's all booked in for ${bookRes.serviceName}${bookRes.priceText ?? ""} on ${bookRes.label}. I've sent you a confirmation text with a quick photo-upload link. Is there anything else I can help with?`;
+        const latencyMs = Math.round(performance.now() - t0);
+        session.record.transcript.push({
+          speaker: "ai",
+          text: spokenText,
+          timestamp: new Date().toISOString(),
+          latencyMs,
         });
-
-        if (booked.ok) {
-          session.record.booked = true;
-          session.record.bookingId = booked.booking.bookingId;
-          session.record.serviceRequested = serviceName;
-          session.record.category = "Booked";
-
-          const confirmSms = await this.sms.sendBookingConfirmation({
-            callerPhone: session.callerPhone,
-            slot: chosen.label,
-            address: [session.record.extractedFields.address, session.record.postcode]
-              .filter(Boolean)
-              .join(", ") || "your address",
-            service: serviceName,
-          });
-          session.record.smsSentIds.push(confirmSms.id);
-
-          const photoSms = await this.sms.sendPhotoUploadInvite({
-            callerPhone: session.callerPhone,
-            callSid: session.callSid,
-          });
-          session.record.smsSentIds.push(photoSms.id);
-
-          const priceText =
-            service?.fixedPriceGbp !== undefined
-              ? service.fixedPriceGbp === 0
-                ? ` (${service.priceNote ?? "free quote"})`
-                : ` at £${service.fixedPriceGbp}`
-              : "";
-
-          const spokenText = `That's all booked in for ${serviceName}${priceText} on ${chosen.label}. I've sent you a confirmation text with a quick photo-upload link. Is there anything else I can help with?`;
-          const latencyMs = Math.round(performance.now() - t0);
-          session.record.transcript.push({
-            speaker: "ai",
-            text: spokenText,
-            timestamp: new Date().toISOString(),
-            latencyMs,
-          });
-          this.store.upsertCall(session.record);
-          return { spokenText, endCall: false, latencyMs };
-        }
+        this.store.upsertCall(session.record);
+        return { spokenText, endCall: false, latencyMs };
       }
     }
 
-    // 8. PRICE ENQUIRY (ONLY CONFIGURED GBP PRICES — NEVER INVENT PRICES)
+    // 10. PRICE ENQUIRY (ONLY CONFIGURED GBP PRICES — NEVER INVENT PRICES)
     if (/\b(?:how\s+much|price|cost|quote|charge|rate)\b/i.test(utterance)) {
       const priceLines = this.config.services
         .filter((s) => s.fixedPriceGbp !== undefined)
@@ -487,6 +927,7 @@ export class ConversationOrchestrator {
         priceLines.length > 0
           ? `Our fixed prices are: ${priceLines.slice(0, 3).join(", ")}. For anything else, ${this.config.ownerName} will confirm the exact cost once we have your details. Would you like to book a slot?`
           : `${this.config.ownerName} confirms exact pricing after reviewing the job details. Would you like me to book a quote visit or take your details for a callback?`;
+      session.lastAskedField = "slot";
       const latencyMs = Math.round(performance.now() - t0);
       session.record.transcript.push({
         speaker: "ai",
@@ -498,13 +939,23 @@ export class ConversationOrchestrator {
       return { spokenText, endCall: false, latencyMs };
     }
 
-    // 9. GUIDED INTAKE NEXT QUESTION (DRIVEN BY ACTIVE INDUSTRY PACK)
+    // 11. GUIDED INTAKE NEXT QUESTION (DRIVEN BY ACTIVE INDUSTRY PACK)
     let nextPrompt: string;
     if (this.config.postcodeRouting.enabled && !session.record.postcode) {
+      session.lastAskedField = "postcode";
       nextPrompt = "I'd be happy to help with that. Could I take your postcode first so I can check our coverage?";
     } else if (!session.record.callerName) {
-      nextPrompt = "Thanks for that. Could I take your name please?";
+      const alreadyAskedName = session.lastAskedField === "callerName";
+      session.lastAskedField = "callerName";
+      if (justCapturedCorePostcode) {
+        nextPrompt = `Got it, ${justCapturedCorePostcode} — right in our core area. Could I take your name please?`;
+      } else if (alreadyAskedName) {
+        nextPrompt = "Sorry, I didn't catch your name there — who am I speaking with?";
+      } else {
+        nextPrompt = "Thanks for that. Could I take your name please?";
+      }
     } else {
+      session.lastAskedField = "slot";
       nextPrompt = `Thanks ${session.record.callerName}. Would you like me to book our next available slot for you, or have ${this.config.ownerName} call you back?`;
     }
 

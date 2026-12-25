@@ -32,12 +32,16 @@ export function buildConversationRelayTwiml(
   const greeting = buildGreetingText(config, opts.returningCallerName);
   const hints = config.mergedPronunciationHints.join(", ");
   const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
+  const effectiveVoiceId =
+    process.env.ELEVENLABS_VOICE_ID?.trim() ||
+    config.voice.elevenLabsVoiceId?.trim() ||
+    config.voice.voiceId;
 
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
     `  <Connect action="${escapeXml(failoverUrl)}">`,
-    `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(config.voice.voiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="true" />`,
+    `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="true" />`,
     "  </Connect>",
     "</Response>",
   ].join("\n");
@@ -111,19 +115,28 @@ export function buildWarmTransferWhisperTwiml(params: {
   ].join("\n");
 }
 
-export function buildWarmTransferDecisionTwiml(digits: string | undefined): string {
+export function buildWarmTransferDecisionTwiml(
+  digits: string | undefined,
+  opts: { conferenceName?: string } = {}
+): string {
   if (digits === "1") {
-    return [
+    const lines = [
       '<?xml version="1.0" encoding="UTF-8"?>',
       "<Response>",
       '  <Say language="en-GB">Bridging your caller now.</Say>',
-      "</Response>",
-    ].join("\n");
+    ];
+    if (opts.conferenceName) {
+      lines.push(
+        `  <Dial><Conference startConferenceOnEnter="true" endConferenceOnExit="true">${escapeXml(opts.conferenceName)}</Conference></Dial>`
+      );
+    }
+    lines.push("</Response>");
+    return lines.join("\n");
   }
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
-    '  <Say language="en-GB">No problem, I will take a priority callback and text you the details.</Say>',
+    '  <Say language="en-GB">No problem, I have logged a priority callback and texted you the caller details so you can ring them straight back.</Say>',
     "  <Hangup/>",
     "</Response>",
   ].join("\n");
