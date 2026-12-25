@@ -1,0 +1,195 @@
+import crypto from "node:crypto";
+import { renderTemplate } from "../config/loader.js";
+import type { CallRecord, ResolvedConfig, SmsLogEntry } from "../types/index.js";
+
+export interface SmsServiceOptions {
+  dryRun?: boolean;
+  twilioAccountSid?: string;
+  twilioAuthToken?: string;
+  onSpendGbp?: (amountGbp: number) => void;
+}
+
+export class SmsService {
+  private readonly config: ResolvedConfig;
+  private readonly dryRun: boolean;
+  private readonly accountSid?: string;
+  private readonly authToken?: string;
+  private readonly onSpendGbp?: (amountGbp: number) => void;
+  /** Key: "<to>:<guardBucket>" -> lastSentMs */
+  private readonly recentSentMap = new Map<string, number>();
+  public readonly sentLog: SmsLogEntry[] = [];
+
+  constructor(config: ResolvedConfig, opts: SmsServiceOptions = {}) {
+    this.config = config;
+    this.accountSid = opts.twilioAccountSid ?? process.env.TWILIO_ACCOUNT_SID;
+    this.authToken = opts.twilioAuthToken ?? process.env.TWILIO_AUTH_TOKEN;
+    this.dryRun = opts.dryRun ?? (!this.accountSid || !this.authToken);
+    this.onSpendGbp = opts.onSpendGbp;
+  }
+
+  private checkRepeatGuard(to: string, bucket: string, nowMs: number): boolean {
+    const windowMs = this.config.smsRepeatGuardMinutes * 60_000;
+    const key = `${to}:${bucket}`;
+    const last = this.recentSentMap.get(key);
+    if (last !== undefined && nowMs - last < windowMs) {
+      return true; // suppressed
+    }
+    this.recentSentMap.set(key, nowMs);
+    return false;
+  }
+
+  async sendSms(params: {
+    to: string;
+    body: string;
+    purpose: SmsLogEntry["purpose"];
+    repeatGuardBucket?: string;
+    nowMs?: number;
+  }): Promise<SmsLogEntry> {
+    const nowMs = params.nowMs ?? Date.now();
+    const id = `sms_${crypto.randomUUID().slice(0, 8)}`;
+
+    if (
+      params.repeatGuardBucket &&
+      this.checkRepeatGuard(params.to, params.repeatGuardBucket, nowMs)
+    ) {
+      const suppressed: SmsLogEntry = {
+        id,
+        to: params.to,
+        from: this.config.twilioNumber,
+        body: params.body,
+        purpose: params.purpose,
+        sentAt: new Date(nowMs).toISOString(),
+        dryRun: this.dryRun,
+        suppressedByRepeatGuard: true,
+      };
+      this.sentLog.push(suppressed);
+      return suppressed;
+    }
+
+    if (!this.dryRun && this.accountSid && this.authToken) {
+      const url = `https://api.twilio.com/2010-04-01/Accounts/${this.accountSid}/Messages.json`;
+      const form = new URLSearchParams({
+        To: params.to,
+        From: this.config.twilioNumber,
+        Body: params.body,
+      });
+      const auth = Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64");
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      });
+      if (!res.ok) {
+        throw new Error(`Twilio SMS API failed: HTTP ${res.status}`);
+      }
+    }
+
+    this.onSpendGbp?.(this.config.spendCap.estimatedCostPerSmsGbp);
+
+    const entry: SmsLogEntry = {
+      id,
+      to: params.to,
+      from: this.config.twilioNumber,
+      body: params.body,
+      purpose: params.purpose,
+      sentAt: new Date(nowMs).toISOString(),
+      dryRun: this.dryRun,
+    };
+    this.sentLog.push(entry);
+    return entry;
+  }
+
+  async sendBookingConfirmation(params: {
+    callerPhone: string;
+    slot: string;
+    address: string;
+    service: string;
+    nowMs?: number;
+  }): Promise<SmsLogEntry> {
+    const body = renderTemplate(this.config.smsTemplates.bookingConfirmed, {
+      companyName: this.config.companyName,
+      slot: params.slot,
+      address: params.address,
+      service: params.service,
+      ownerName: this.config.ownerName,
+    });
+    return this.sendSms({
+      to: params.callerPhone,
+      body,
+      purpose: "caller_confirmation",
+      repeatGuardBucket: "caller_confirmation",
+      nowMs: params.nowMs,
+    });
+  }
+
+  async sendPhotoUploadInvite(params: {
+    callerPhone: string;
+    callSid: string;
+    nowMs?: number;
+  }): Promise<SmsLogEntry> {
+    const uploadUrl = `${this.config.publicBaseUrl}/upload/${encodeURIComponent(params.callSid)}`;
+    const body = renderTemplate(this.config.smsTemplates.photoUploadInvite, {
+      companyName: this.config.companyName,
+      photoPrompt:
+        this.config.pack.photoUploadPrompt ??
+        "Tap here to share any helpful photos or details ahead of your appointment:",
+      uploadUrl,
+    });
+    return this.sendSms({
+      to: params.callerPhone,
+      body,
+      purpose: "caller_photo_link",
+      repeatGuardBucket: "caller_photo_link",
+      nowMs: params.nowMs,
+    });
+  }
+
+  async sendFailoverMissedCall(callerPhone: string, nowMs?: number): Promise<SmsLogEntry> {
+    const body = renderTemplate(this.config.smsTemplates.failoverMissedCall, {
+      companyName: this.config.companyName,
+      ownerName: this.config.ownerName,
+    });
+    return this.sendSms({
+      to: callerPhone,
+      body,
+      purpose: "failover_missed_call",
+      repeatGuardBucket: "failover_missed_call",
+      nowMs,
+    });
+  }
+
+  async sendOwnerJobCard(record: CallRecord, nowMs?: number): Promise<SmsLogEntry> {
+    const urgency =
+      record.category === "Safety Redirect"
+        ? "SAFETY REDIRECT"
+        : record.category === "Urgent"
+          ? "URGENT"
+          : "ROUTINE";
+    const header = renderTemplate(this.config.smsTemplates.ownerJobCardHeader, {
+      urgency,
+      service: record.serviceRequested ?? "General Enquiry",
+      companyName: this.config.companyName,
+    });
+    const lines = [
+      header,
+      `Caller: ${record.callerName ?? "Unknown"} — ${record.callerPhone}`,
+      record.postcode ? `Postcode: ${record.postcode} (${record.postcodeZone ?? "n/a"})` : null,
+      record.extractedFields.address ? `Address: ${record.extractedFields.address}` : null,
+      record.extractedFields.issue || record.extractedFields.details
+        ? `Details: ${record.extractedFields.issue ?? record.extractedFields.details}`
+        : null,
+      `Status: ${record.booked ? "Booked (" + (record.bookingId ?? "confirmed") + ")" : record.category}`,
+      `Dashboard: ${this.config.publicBaseUrl}/dashboard`,
+    ].filter(Boolean);
+
+    return this.sendSms({
+      to: this.config.ownerMobile,
+      body: lines.join("\n"),
+      purpose: "owner_job_card",
+      nowMs,
+    });
+  }
+}

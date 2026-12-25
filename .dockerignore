@@ -1,0 +1,26 @@
+# Dependencies and build output (reinstalled/rebuilt inside the image)
+node_modules
+dist
+
+# Secrets - never bake into the image
+.env
+.env.*
+!.env.example
+
+# Runtime data
+data
+
+# Tests and docs not needed at runtime
+tests
+*.md
+
+# Tooling / VCS / deploy config
+.git
+.gitignore
+.vscode
+.idea
+Dockerfile
+.dockerignore
+fly.toml
+npm-debug.log*
+coverage

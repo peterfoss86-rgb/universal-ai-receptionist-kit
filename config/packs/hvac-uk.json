@@ -1,0 +1,197 @@
+{
+  "packId": "hvac-uk",
+  "name": "UK Heating, Plumbing & Gas (HVAC ResponseOps)",
+  "description": "Specialised UK plumbing, heating, boiler and gas engineering pack with deterministic Gas Safe / 0800 111 999 / 0800 002 001 / 999 / 105 / Floodline guardrails.",
+  "defaultRoleTitle": "AI receptionist",
+  "defaultTeamMemberTitle": "engineer",
+  "postcodeRequiredByDefault": true,
+  "pronunciationHints": [
+    "HVAC ResponseOps",
+    "Worcester Bosch",
+    "Vaillant",
+    "Viessmann",
+    "Ideal Logic",
+    "Baxi",
+    "Glow-worm",
+    "CP12",
+    "Gas Safe",
+    "stopcock",
+    "combi boiler",
+    "unvented cylinder",
+    "dot co dot UK"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Caller Name",
+      "required": true,
+      "promptHint": "Ask for their full name."
+    },
+    {
+      "key": "postcode",
+      "label": "UK Postcode",
+      "required": true,
+      "promptHint": "Ask for their UK postcode and confirm phonetically."
+    },
+    {
+      "key": "address",
+      "label": "House Number & Street",
+      "required": true,
+      "promptHint": "Ask for the house number and street name."
+    },
+    {
+      "key": "tenure",
+      "label": "Property Tenure",
+      "required": false,
+      "promptHint": "Ask if homeowner, landlord, letting agent, or tenant."
+    },
+    {
+      "key": "issue",
+      "label": "Heating/Plumbing Issue",
+      "required": true,
+      "promptHint": "Capture the fault, boiler make/model, and any fault code."
+    },
+    {
+      "key": "preferredWindow",
+      "label": "Preferred Arrival Window",
+      "required": false,
+      "promptHint": "Morning, afternoon, or specific day."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "uk_gas_leak",
+      "name": "UK Gas Smell / Suspected Gas Leak",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bsmell(?:s|ing)?\\s+(?:of\\s+)?gas\\b",
+        "\\bgas\\s+smell\\b",
+        "\\bgas\\s+leak\\b",
+        "\\bleaking\\s+gas\\b",
+        "\\bhissing\\s+(?:from\\s+(?:the\\s+)?)?gas\\b",
+        "\\bboiler\\s+smells?\\s+of\\s+gas\\b"
+      ],
+      "escalationPatterns": [
+        "\\bdizzy\\b",
+        "\\bfaint\\b",
+        "\\bunconscious\\b",
+        "\\bheadache\\b",
+        "\\bnausea\\b",
+        "\\bfeel(?:ing)?\\s+(?:sick|unwell|ill)\\b"
+      ],
+      "regionalOverrides": [
+        {
+          "region": "Northern Ireland",
+          "patterns": [
+            "\\bnorthern\\s+ireland\\b",
+            "\\bbelfast\\b",
+            "\\bBT\\d{1,2}\\b"
+          ],
+          "emergencyNumber": "0800 002 001",
+          "script": "Please stop straight away for your safety. Do not use any electrical switches or naked flames, open your doors and windows, turn off the gas at the meter if it is safe to do so, and call the Northern Ireland Gas Emergency Service immediately on 0800 002 001. If anyone feels unwell, call 999 right away."
+        }
+      ],
+      "emergencyNumber": "0800 111 999",
+      "escalationNumber": "999",
+      "script": "Please stop straight away for your safety. Do not touch any electrical switches or use naked flames, open your doors and windows, turn off the gas at the meter if it is safe to do so, and call the National Gas Emergency Service immediately on 0800 111 999. That number is free, 24 hours a day. I cannot book a routine visit ahead of calling 0800 111 999.",
+      "escalationScript": "Please leave the property immediately into fresh air. Do not touch any electrical switches or naked flames, and call 999 right away for medical help and the National Gas Emergency Service on 0800 111 999.",
+      "blockBooking": true,
+      "alertTag": "GAS/CO SAFETY REDIRECT"
+    },
+    {
+      "id": "uk_co_alarm",
+      "name": "Carbon Monoxide (CO) Alarm or Symptoms",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bcarbon\\s+monoxide\\b",
+        "\\bco\\s+alarm\\b",
+        "\\bco\\s+detector\\b",
+        "\\bmonoxide\\s+alarm\\b"
+      ],
+      "escalationPatterns": [
+        "\\bheadache\\b",
+        "\\bdizzy\\b",
+        "\\bnausea\\b",
+        "\\bunwell\\b",
+        "\\bunconscious\\b",
+        "\\bfeeling\\s+sick\\b",
+        "\\bsymptoms\\b"
+      ],
+      "emergencyNumber": "0800 111 999",
+      "escalationNumber": "999",
+      "script": "Please leave the property immediately into fresh air, open doors and windows on your way out if safe, switch off appliances if safe, and call the National Gas Emergency Service immediately on 0800 111 999. If anyone has a headache, feels dizzy, or feels unwell, call 999 straight away.",
+      "escalationScript": "Please get everyone out of the property into fresh air immediately and call 999 right away because of the symptoms, and also report it to the National Gas Emergency Service on 0800 111 999.",
+      "blockBooking": true,
+      "alertTag": "GAS/CO SAFETY REDIRECT"
+    },
+    {
+      "id": "uk_electrical_water_hazard",
+      "name": "Electrical Hazard / Water in Fuse Box",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bwater\\s+(?:is\\s+)?(?:pouring|leaking|getting|dripping|running)\\s+(?:in|into|onto)\\s+(?:the\\s+|our\\s+|my\\s+)?(?:fuse\\s*box|consumer\\s+unit|electrics|sockets?)\\b",
+        "\\bfuse\\s*box\\s+(?:sparking|smoking|wet|flooded)\\b",
+        "\\belectrical\\s+(?:fire|hazard|sparks?|shock)\\b",
+        "\\bpower\\s+cut\\s+(?:and\\s+)?(?:sparks|burning)\\b"
+      ],
+      "escalationPatterns": [
+        "\\bfire\\b",
+        "\\bsmoke\\b",
+        "\\bsparks?\\b",
+        "\\bshock\\b",
+        "\\bflames?\\b"
+      ],
+      "emergencyNumber": "105",
+      "escalationNumber": "999",
+      "script": "For your safety, do not touch wet electrical equipment. Only turn off the mains power if the switch is completely dry and safe to reach. Please call 105, the free UK electrical emergency line, right away, or call 999 if there are any sparks, smoke, or immediate danger.",
+      "escalationScript": "Please move everyone to a safe place immediately and call 999 right away for the fire service, and report the electrical emergency on 105 once you are safe.",
+      "blockBooking": true,
+      "alertTag": "ELECTRICAL SAFETY REDIRECT"
+    },
+    {
+      "id": "uk_floodline",
+      "name": "Severe External / River Flooding",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bsevere\\s+flood(?:ing)?\\b",
+        "\\briver\\s+(?:has\\s+)?flood(?:ed|ing)\\b",
+        "\\bflood\\s+water\\s+entering\\b",
+        "\\bexternal\\s+flooding\\b",
+        "\\bfloodline\\b"
+      ],
+      "emergencyNumber": "0345 988 1188",
+      "escalationNumber": "999",
+      "script": "For severe flooding advice, please call Floodline on 0345 988 1188, available 24 hours a day. If anyone is in immediate danger to life, call 999 right away. If it is an internal pipe leak and safe to reach, turn off your internal stopcock.",
+      "blockBooking": true,
+      "alertTag": "FLOODLINE SAFETY REDIRECT"
+    },
+    {
+      "id": "uk_no_diy_gas",
+      "name": "No DIY Gas / Boiler Repair Advice",
+      "severity": "diy_refused",
+      "patterns": [
+        "\\b(?:take|pull|remove)\\s+(?:the\\s+)?(?:boiler\\s+)?(?:cover|casing|front)\\s+off\\b",
+        "\\breset\\s+(?:the\\s+)?gas\\s+valve\\b",
+        "\\bfix\\s+(?:the\\s+)?gas\\s+(?:pipe|valve|burner|boiler)\\s+myself\\b",
+        "\\bdiy\\s+gas\\b",
+        "\\bopen\\s+(?:up\\s+)?(?:the\\s+)?boiler\\b"
+      ],
+      "script": "I cannot give DIY advice on opening a boiler or working on gas components, as that must legally be carried out by a Gas Safe registered engineer. I can book a qualified Gas Safe engineer visit for you instead—would you like me to check our next available slot?",
+      "blockBooking": false,
+      "alertTag": "DIY GAS ADVICE REFUSED"
+    }
+  ],
+  "urgentKeywords": [
+    "burst pipe",
+    "uncontrollable leak",
+    "water pouring",
+    "no heating",
+    "no hot water",
+    "elderly",
+    "baby",
+    "boiler leaking rapidly",
+    "tripping electrics"
+  ],
+  "photoUploadPrompt": "Tap here to send a quick photo of your boiler data badge, fault code, or leak so our engineer brings the right parts:",
+  "llmDomainInstructions": "You are a warm, natural British English AI receptionist for a UK heating, plumbing and gas firm. Never give DIY gas advice, never claim to be a Gas Safe engineer, never invent prices outside the configured service list, and always verify UK postcodes phonetically."
+}

@@ -1,0 +1,106 @@
+{
+  "companyName": "Devon Sparkle Cleaning Ltd",
+  "industryPack": "general-business",
+  "ownerName": "Claire Evans",
+  "ownerMobile": "+447700900222",
+  "twilioNumber": "+447700900901",
+  "publicBaseUrl": "https://receptionist.devonsparkle.example.co.uk",
+  "websiteSpoken": "devon sparkle dot co dot UK",
+  "voice": {
+    "ttsProvider": "ElevenLabs",
+    "voiceId": "Xb7hH8MSUJpSbSDYk0k2",
+    "language": "en-GB",
+    "transcriptionProvider": "Deepgram",
+    "speechModel": "nova-3-general",
+    "pronunciationHints": [
+      "Devon Sparkle",
+      "Exeter",
+      "Newton Abbot"
+    ]
+  },
+  "greetingTemplate": "Hello, you're through to {{companyName}}'s AI receptionist, and this call is recorded. How can I help today?",
+  "timezone": "Europe/London",
+  "businessHours": {
+    "days": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6
+    ],
+    "start": "08:00",
+    "end": "18:00"
+  },
+  "overflowRingSeconds": 15,
+  "emergencyCalloutFeeGbp": 45,
+  "emergencyCalloutDisclosure": "For same-day urgent clean-ups there is a £45 priority fee. Would you like me to check if Claire is free?",
+  "currency": "GBP",
+  "services": [
+    {
+      "id": "regular-clean",
+      "name": "Weekly Domestic Clean (2 hrs)",
+      "durationMinutes": 120,
+      "fixedPriceGbp": 48
+    },
+    {
+      "id": "deep-clean",
+      "name": "Full Property Deep Clean",
+      "durationMinutes": 180,
+      "fixedPriceGbp": 140
+    },
+    {
+      "id": "end-of-tenancy",
+      "name": "End of Tenancy Clean",
+      "durationMinutes": 240,
+      "fixedPriceGbp": 195,
+      "urgentEligible": true
+    },
+    {
+      "id": "commercial-quote",
+      "name": "Office / Commercial Cleaning Quote",
+      "durationMinutes": 45,
+      "fixedPriceGbp": 0,
+      "priceNote": "Free site quote"
+    }
+  ],
+  "postcodeRouting": {
+    "enabled": false,
+    "coreOutwardCodes": [],
+    "extendedZones": [],
+    "outOfAreaMessage": "Sorry, we don't cover that area yet."
+  },
+  "calendar": {
+    "provider": "mock",
+    "calendarId": "primary",
+    "travelBufferMinutes": 15,
+    "maxJobsPerDay": 8,
+    "defaultSlotMinutes": 120
+  },
+  "fsm": {
+    "provider": "webhook",
+    "webhookUrl": "https://hooks.devonsparkle.example.co.uk/new-enquiry"
+  },
+  "smsTemplates": {
+    "bookingConfirmed": "{{companyName}}: Your {{service}} is booked for {{slot}}. Reply to this text if you need to change anything.",
+    "photoUploadInvite": "{{companyName}}: {{photoPrompt}} {{uploadUrl}}",
+    "callbackPromised": "{{companyName}}: Thanks {{callerName}}, {{ownerName}} has your enquiry and will call you back shortly.",
+    "failoverMissedCall": "Sorry we missed your call at {{companyName}}. Reply with what cleaning service you need and we'll get straight back to you.",
+    "ownerJobCardHeader": "[{{urgency}}] {{service}} — {{companyName}}"
+  },
+  "smsRepeatGuardMinutes": 120,
+  "retention": {
+    "audioDays": 90,
+    "transcriptDays": 90,
+    "jobLogDays": 365
+  },
+  "spendCap": {
+    "monthlyLimitGbp": 30,
+    "warningThresholdRatio": 0.8,
+    "estimatedCostPerMinuteGbp": 0.08,
+    "estimatedCostPerSmsGbp": 0.04
+  },
+  "overrideAuthorisedNumbers": [
+    "+447700900222"
+  ]
+}

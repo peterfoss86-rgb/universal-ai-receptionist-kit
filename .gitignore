@@ -1,0 +1,18 @@
+node_modules/
+dist/
+coverage/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Runtime data (call logs, transcripts, spend)
+data/
+data/*.json
+
+# Logs / editor
+npm-debug.log*
+.vscode/
+.idea/
+.DS_Store

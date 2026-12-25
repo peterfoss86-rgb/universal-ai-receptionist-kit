@@ -1,0 +1,152 @@
+{
+  "companyName": "Torbay Heating & Plumbing Ltd",
+  "industryPack": "hvac-uk",
+  "ownerName": "Dave Miller",
+  "ownerMobile": "+447700900123",
+  "onCallRota": [
+    "+447700900123",
+    "+447700900124"
+  ],
+  "twilioNumber": "+447700900900",
+  "publicBaseUrl": "https://receptionist.torbayheating.example.co.uk",
+  "websiteSpoken": "torbay heating dot co dot UK",
+  "voice": {
+    "ttsProvider": "ElevenLabs",
+    "voiceId": "Xb7hH8MSUJpSbSDYk0k2",
+    "language": "en-GB",
+    "transcriptionProvider": "Deepgram",
+    "speechModel": "nova-3-general",
+    "pronunciationHints": [
+      "Torbay",
+      "Paignton",
+      "Brixham",
+      "Torquay"
+    ]
+  },
+  "greetingTemplate": "Hello, you're through to {{companyName}}'s AI receptionist, and this call is recorded for quality. How can I help today?",
+  "timezone": "Europe/London",
+  "businessHours": {
+    "days": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "start": "08:00",
+    "end": "18:00"
+  },
+  "overflowRingSeconds": 15,
+  "emergencyCalloutFeeGbp": 95,
+  "emergencyCalloutDisclosure": "Our urgent call-out rate is £95 for the first hour. Would you like me to put you straight through to Dave?",
+  "currency": "GBP",
+  "services": [
+    {
+      "id": "boiler-service",
+      "name": "Annual Boiler Service",
+      "durationMinutes": 60,
+      "fixedPriceGbp": 85
+    },
+    {
+      "id": "cp12",
+      "name": "Landlord Gas Safety Certificate (CP12)",
+      "durationMinutes": 60,
+      "fixedPriceGbp": 75
+    },
+    {
+      "id": "boiler-breakdown",
+      "name": "Boiler Breakdown Diagnostic",
+      "durationMinutes": 90,
+      "fixedPriceGbp": 85,
+      "urgentEligible": true
+    },
+    {
+      "id": "burst-pipe",
+      "name": "Emergency Leak / Burst Pipe",
+      "durationMinutes": 90,
+      "fixedPriceGbp": 95,
+      "urgentEligible": true
+    },
+    {
+      "id": "new-boiler-quote",
+      "name": "New Boiler Quote Survey",
+      "durationMinutes": 60,
+      "fixedPriceGbp": 0,
+      "priceNote": "Free no-obligation quote"
+    }
+  ],
+  "postcodeRouting": {
+    "enabled": true,
+    "coreOutwardCodes": [
+      "TQ1",
+      "TQ2",
+      "TQ3",
+      "TQ4",
+      "TQ5",
+      "TQ12",
+      "TQ13",
+      "TQ14",
+      "EX1",
+      "EX2",
+      "EX3",
+      "EX4"
+    ],
+    "extendedZones": [
+      {
+        "outwardCodes": [
+          "PL1",
+          "PL2",
+          "PL3",
+          "PL4",
+          "PL7",
+          "PL8",
+          "PL9"
+        ],
+        "surchargeGbp": 20,
+        "allowedDays": [
+          "Tuesday",
+          "Thursday"
+        ],
+        "disclosure": "We cover PL postcodes on Tuesdays and Thursdays with a £20 travel supplement."
+      }
+    ],
+    "outOfAreaMessage": "I'm sorry, we don't cover that postcode area at the moment, so I wouldn't want to keep you waiting. I can note your details in case we expand nearby, or you may want to try a local Gas Safe registered engineer."
+  },
+  "calendar": {
+    "provider": "mock",
+    "calendarId": "primary",
+    "travelBufferMinutes": 30,
+    "maxJobsPerDay": 6,
+    "defaultSlotMinutes": 60
+  },
+  "fsm": {
+    "provider": "servicem8",
+    "webhookUrl": "https://api.servicem8.com/api_1.0/job.json",
+    "emailToEnquiryAddress": "enquiries@torbayheating.example.co.uk"
+  },
+  "smsTemplates": {
+    "bookingConfirmed": "{{companyName}}: Confirmed for {{slot}} at {{address}} ({{service}}). Reply to this text if you need to reschedule.",
+    "photoUploadInvite": "{{companyName}}: {{photoPrompt}} {{uploadUrl}}",
+    "callbackPromised": "{{companyName}}: Thanks {{callerName}}, we have your details and {{ownerName}} will call you back shortly.",
+    "failoverMissedCall": "Sorry we missed your call at {{companyName}}. Reply with your postcode and a brief note on what you need, and {{ownerName}} will get straight back to you.",
+    "ownerJobCardHeader": "[{{urgency}}] {{service}} — {{companyName}}"
+  },
+  "smsRepeatGuardMinutes": 120,
+  "retention": {
+    "audioDays": 90,
+    "transcriptDays": 90,
+    "jobLogDays": 365
+  },
+  "spendCap": {
+    "monthlyLimitGbp": 40,
+    "warningThresholdRatio": 0.8,
+    "estimatedCostPerMinuteGbp": 0.08,
+    "estimatedCostPerSmsGbp": 0.04
+  },
+  "vipNumbers": [
+    "+447700900555"
+  ],
+  "overrideAuthorisedNumbers": [
+    "+447700900123"
+  ]
+}

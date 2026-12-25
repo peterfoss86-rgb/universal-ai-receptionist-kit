@@ -1,0 +1,71 @@
+{
+  "packId": "general-business",
+  "name": "Universal UK Service & General Business",
+  "description": "Industry-agnostic pack for any company (cleaning company, builder, salon, clinic, consultant, trades, or local service business). Configurable intake, optional postcode routing, and universal safety guardrails.",
+  "defaultRoleTitle": "AI receptionist",
+  "defaultTeamMemberTitle": "team member",
+  "postcodeRequiredByDefault": false,
+  "pronunciationHints": [
+    "dot co dot UK"
+  ],
+  "intakeFields": [
+    {
+      "key": "callerName",
+      "label": "Caller Name",
+      "required": true,
+      "promptHint": "Ask for their full name."
+    },
+    {
+      "key": "service",
+      "label": "Service Needed",
+      "required": true,
+      "promptHint": "Ask which service or enquiry they are calling about."
+    },
+    {
+      "key": "locationOrPostcode",
+      "label": "Location / Postcode",
+      "required": false,
+      "promptHint": "Ask for their location or postcode if relevant."
+    },
+    {
+      "key": "details",
+      "label": "Enquiry Details",
+      "required": true,
+      "promptHint": "Summarise their request, property/project size, or key details."
+    },
+    {
+      "key": "preferredWindow",
+      "label": "Preferred Day/Time",
+      "required": false,
+      "promptHint": "Ask for their preferred day or time slot."
+    }
+  ],
+  "safetyRules": [
+    {
+      "id": "general_fire_medical_danger",
+      "name": "General Immediate Danger / Medical / Fire",
+      "severity": "level0_life_safety",
+      "patterns": [
+        "\\bhouse\\s+(?:is\\s+)?on\\s+fire\\b",
+        "\\bsomeone\\s+(?:is\\s+)?unconscious\\b",
+        "\\bchest\\s+pain\\b",
+        "\\bimmediate\\s+danger\\b",
+        "\\bcall\\s+an\\s+ambulance\\b"
+      ],
+      "emergencyNumber": "999",
+      "script": "If anyone is in immediate danger or needs urgent medical or fire assistance, please hang up and call 999 straight away.",
+      "blockBooking": true,
+      "alertTag": "LIFE SAFETY REDIRECT (999)"
+    }
+  ],
+  "urgentKeywords": [
+    "urgent",
+    "emergency",
+    "same day",
+    "today",
+    "last minute",
+    "asap"
+  ],
+  "photoUploadPrompt": "Tap here to share any helpful photos or notes ahead of your appointment:",
+  "llmDomainInstructions": "You are a warm, professional British English AI receptionist. Collect the caller's name, enquiry details, and preferred appointment time clearly and concisely. Only quote fixed prices listed in the company's service menu, never invent prices, and never accept payment card numbers over the phone."
+}
