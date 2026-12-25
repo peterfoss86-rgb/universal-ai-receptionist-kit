@@ -1,11 +1,12 @@
 import http from "node:http";
 import crypto from "node:crypto";
+import path from "node:path";
 import express, { type Express, type Request, type Response, type NextFunction } from "express";
 import type { WebSocketServer } from "ws";
 import { ConversationOrchestrator } from "../ai/orchestrator.js";
 import type { ClaudeConversationClient } from "../ai/claudeClient.js";
 import { BusinessClaudeHub, type BusinessHubOptions } from "../ai/businessHub.js";
-import { ReceptionistStore } from "../dashboard/store.js";
+import { ReceptionistStore, DEFAULT_CLIENT_ID } from "../dashboard/store.js";
 import { renderDashboardHtml } from "../dashboard/html.js";
 import { createCalendarAdapter, type CalendarAdapter } from "../integrations/calendar.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
@@ -25,7 +26,24 @@ import {
   buildWarmTransferDecisionTwiml,
   buildWarmTransferWhisperTwiml,
 } from "./twiml.js";
-import type { ResolvedConfig, SpendStatus, UploadedPhotoRecord } from "../types/index.js";
+import type {
+  ClientProfile,
+  CompanyConfig,
+  ResolvedConfig,
+  SpendStatus,
+  UploadedPhotoRecord,
+} from "../types/index.js";
+import { toCompanyConfig } from "../config/loader.js";
+import {
+  ClientValidationError,
+  defaultPacksDir,
+  hydrateCompanyConfig,
+  optionalDedicatedNumber,
+  parseProductTier,
+} from "../clients/hydrate.js";
+import { extractDialledNumber, normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
+import { TRADE_PRESETS } from "../clients/presets.js";
+import { buildClientRuntime, type ClientRuntime } from "../clients/runtime.js";
 
 function escHtml(value: unknown): string {
   return String(value ?? "")
@@ -49,6 +67,7 @@ export interface ReceptionistServerOptions {
   urlImporterOptions?: UrlImporterOptions;
   businessHub?: BusinessClaudeHub;
   businessHubOptions?: BusinessHubOptions;
+  packsDir?: string;
 }
 
 export interface ReceptionistServerBundle {
@@ -64,12 +83,36 @@ export interface ReceptionistServerBundle {
   transferService: TwilioTransferService;
 }
 
+function requestOrigin(req: Request, fallbackBaseUrl: string): string {
+  const forwardedProto = String(req.header("x-forwarded-proto") ?? "")
+    .split(",")[0]
+    .trim();
+  const forwardedHost = String(req.header("x-forwarded-host") ?? "")
+    .split(",")[0]
+    .trim();
+  const proto = forwardedProto || req.protocol || "http";
+  const host = forwardedHost || req.header("host") || "";
+  if (host) return `${proto}://${host}`.replace(/\/+$/, "");
+  return fallbackBaseUrl.replace(/\/+$/, "");
+}
+
+function webhookUrls(origin: string) {
+  return {
+    voiceIncoming: `${origin}/twilio/voice/incoming`,
+    voiceStatus: `${origin}/twilio/voice/status`,
+    smsIncoming: `${origin}/twilio/sms/incoming`,
+  };
+}
+
 export function createReceptionistServer(
   config: ResolvedConfig,
   opts: ReceptionistServerOptions = {}
 ): ReceptionistServerBundle {
   const dryRun = opts.dryRun ?? true;
   const nowProvider = opts.nowProvider ?? (() => new Date());
+  const packsDir = opts.packsDir ?? defaultPacksDir();
+  const templateCompany = toCompanyConfig(config);
+  const sharedDemoNumber = normaliseUkPhoneToE164(config.twilioNumber) ?? config.twilioNumber;
 
   const spendWarnings: SpendStatus[] = [];
   const store = new ReceptionistStore(config, {
@@ -79,6 +122,7 @@ export function createReceptionistServer(
       opts.onSpendWarning?.(status);
     },
   });
+  store.seedDefaultClientIfEmpty(nowProvider());
 
   const sms = new SmsService(config, {
     dryRun,
@@ -98,7 +142,89 @@ export function createReceptionistServer(
     claudeClient: opts.claudeClient,
   });
 
+  const defaultRuntime: ClientRuntime = {
+    clientId: DEFAULT_CLIENT_ID,
+    companyName: config.companyName,
+    updatedAt: store.getDefaultClient()?.updatedAt ?? nowProvider().toISOString(),
+    config,
+    sms,
+    calendar,
+    fsm,
+    orchestrator,
+    transferService,
+  };
+
+  const runtimeCache = new Map<string, ClientRuntime>();
+  const callClientMap = new Map<string, string>();
+
+  const invalidateRuntime = (clientId?: string) => {
+    if (clientId) runtimeCache.delete(clientId);
+    else runtimeCache.clear();
+  };
+
+  const runtimeForClient = (client: ClientProfile | undefined): ClientRuntime => {
+    if (!client) return defaultRuntime;
+    const isUntouchedDefault =
+      client.isDefault &&
+      client.id === DEFAULT_CLIENT_ID &&
+      client.updatedAt === defaultRuntime.updatedAt &&
+      client.config.companyName === config.companyName;
+    if (isUntouchedDefault) return defaultRuntime;
+
+    const cached = runtimeCache.get(client.id);
+    if (cached && cached.updatedAt === client.updatedAt) return cached;
+
+    const built = buildClientRuntime({
+      client,
+      packsDir,
+      publicBaseUrl: config.publicBaseUrl,
+      store,
+      dryRun,
+      nowProvider,
+      claudeClient: opts.claudeClient,
+      calendar: client.isDefault ? opts.calendar : undefined,
+      fsm: client.isDefault ? opts.fsm : undefined,
+      transferService: client.isDefault ? opts.transferService : undefined,
+    });
+    runtimeCache.set(client.id, built);
+    return built;
+  };
+
+  const runtimeFromRequest = (req: Request): ClientRuntime => {
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const callSid = body.CallSid ? String(body.CallSid) : undefined;
+    if (callSid && callClientMap.has(callSid)) {
+      const mapped = store.getClient(callClientMap.get(callSid)!);
+      if (mapped) return runtimeForClient(mapped);
+    }
+    const dialled = extractDialledNumber(body);
+    const resolved = store.resolveClientForCall(dialled, sharedDemoNumber);
+    const runtime = runtimeForClient(resolved.client);
+    if (callSid) callClientMap.set(callSid, runtime.clientId);
+    return runtime;
+  };
+
+  const runtimeFromCallSid = (callSid?: string): ClientRuntime => {
+    if (callSid) {
+      const mappedId = callClientMap.get(callSid);
+      if (mappedId) {
+        const mapped = store.getClient(mappedId);
+        if (mapped) return runtimeForClient(mapped);
+      }
+      const existing = store.getCall(callSid);
+      if (existing?.clientId) {
+        const mapped = store.getClient(existing.clientId);
+        if (mapped) return runtimeForClient(mapped);
+      }
+    }
+    return runtimeForClient(store.resolveClientForCall(undefined, sharedDemoNumber).client);
+  };
+
   const app = express();
+  app.set("trust proxy", true);
   app.use(express.urlencoded({ extended: false, limit: "3mb" }));
   app.use(express.json({ limit: "3mb" }));
 
@@ -139,6 +265,7 @@ export function createReceptionistServer(
     "/api/retention/purge",
     "/api/setup",
     "/api/claude",
+    "/api/clients",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -180,43 +307,72 @@ export function createReceptionistServer(
   };
 
   app.get("/health", (_req, res) => {
+    const demo = store.getActiveDemoClient();
     res.json({
       ok: true,
-      company: config.companyName,
-      industryPack: config.pack.packId,
+      company: demo?.config.companyName ?? config.companyName,
+      industryPack: demo?.config.industryPack ?? config.pack.packId,
       spend: store.getSpendStatus(nowProvider()),
     });
   });
 
   // 1. Primary Twilio Voice Incoming Webhook
   app.post("/twilio/voice/incoming", async (req, res) => {
+    const runtime = runtimeFromRequest(req);
+    const callConfig = runtime.config;
     const callerPhone = String(req.body?.From ?? "+447700900000");
     const spend = store.getSpendStatus(nowProvider());
-    const mode = modeManager.resolveOperatingMode(config, {
+    const mode = modeManager.resolveOperatingMode(callConfig, {
       now: nowProvider(),
       spendCapReached: spend.capReached,
     });
-    const isVip = modeManager.isVipCaller(callerPhone, config);
-    const returning = store.findRecentCallerHistory(callerPhone);
+    const isVip = modeManager.isVipCaller(callerPhone, callConfig);
+    const returning = store.findRecentCallerHistory(callerPhone, runtime.clientId);
+    const client = store.getClient(runtime.clientId);
+    const textBackOnly = store.clientProductTier(client) === "text_back";
+    const effectiveMode = textBackOnly ? "failover_only" : mode;
 
-    if (mode === "failover_only") {
-      await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+    if (effectiveMode === "failover_only") {
+      const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      if (textBackOnly) {
+        const callSid = String(req.body?.CallSid ?? `CA_textback_${Date.now()}`);
+        store.upsertCall({
+          callSid,
+          callerPhone,
+          clientId: runtime.clientId,
+          companyName: runtime.companyName,
+          startedAt: nowProvider().toISOString(),
+          endedAt: nowProvider().toISOString(),
+          durationSeconds: 0,
+          category: "Failover SMS",
+          safetyAlerts: [],
+          extractedFields: {},
+          booked: false,
+          unbookedReason: "Missed-call text-back sent",
+          transcript: [],
+          smsSentIds: [sent.id],
+          fsmSynced: false,
+          estimatedCostGbp: callConfig.spendCap.estimatedCostPerSmsGbp,
+        });
+      }
     }
 
     const twiml = buildIncomingRouteTwiml({
-      config,
-      mode,
-      isVip,
+      config: callConfig,
+      mode: effectiveMode,
+      isVip: textBackOnly ? false : isVip,
       wsUrl: getWsUrl(),
       returningCallerName: returning?.callerName,
+      clientId: runtime.clientId,
     });
 
     res.type("text/xml").send(twiml);
   });
 
   // 2. Overflow Press-1 Call Screening (rejects engineer's personal voicemail)
-  app.post("/twilio/voice/screen", (_req, res) => {
-    res.type("text/xml").send(buildPressOneWhisperTwiml(config));
+  app.post("/twilio/voice/screen", (req, res) => {
+    const runtime = runtimeFromRequest(req);
+    res.type("text/xml").send(buildPressOneWhisperTwiml(runtime.config));
   });
 
   app.post("/twilio/voice/screen-result", (req, res) => {
@@ -231,12 +387,14 @@ export function createReceptionistServer(
       res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
       return;
     }
+    const runtime = runtimeFromRequest(req);
     const callerPhone = String(req.body?.From ?? "+447700900000");
-    const returning = store.findRecentCallerHistory(callerPhone);
+    const returning = store.findRecentCallerHistory(callerPhone, runtime.clientId);
     res.type("text/xml").send(
-      buildConversationRelayTwiml(config, {
+      buildConversationRelayTwiml(runtime.config, {
         wsUrl: getWsUrl(),
         returningCallerName: returning?.callerName,
+        clientId: runtime.clientId,
       })
     );
   });
@@ -249,17 +407,18 @@ export function createReceptionistServer(
     const callSid = req.query.callSid ? String(req.query.callSid) : undefined;
     const callerPhone = req.query.callerPhone ? String(req.query.callerPhone) : undefined;
     const conference = req.query.conference ? String(req.query.conference) : undefined;
+    const runtime = runtimeFromCallSid(callSid);
 
     const decisionParams = new URLSearchParams();
     if (callSid) decisionParams.set("callSid", callSid);
     if (callerPhone) decisionParams.set("callerPhone", callerPhone);
     if (conference) decisionParams.set("conference", conference);
     const qs = decisionParams.toString();
-    const decisionUrl = `${config.publicBaseUrl}/twilio/transfer/decision${qs ? `?${qs}` : ""}`;
+    const decisionUrl = `${runtime.config.publicBaseUrl}/twilio/transfer/decision${qs ? `?${qs}` : ""}`;
 
     res.type("text/xml").send(
       buildWarmTransferWhisperTwiml({
-        companyName: config.companyName,
+        companyName: runtime.config.companyName,
         callerName,
         postcode,
         summary,
@@ -277,6 +436,7 @@ export function createReceptionistServer(
         ? String(req.body.From)
         : undefined;
     const conferenceName = req.query.conference ? String(req.query.conference) : undefined;
+    const runtime = runtimeFromCallSid(callSid);
 
     const existing = callSid ? store.getCall(callSid) : undefined;
     if (digits === "1") {
@@ -293,8 +453,8 @@ export function createReceptionistServer(
       store.upsertCall(existing);
     }
     if (callerPhone) {
-      await sms.sendSms({
-        to: config.ownerMobile,
+      await runtime.sms.sendSms({
+        to: runtime.config.ownerMobile,
         body: `[URGENT CALLBACK NEEDED] Transfer declined/missed for ${callerPhone}. Please call back ASAP.`,
         purpose: "owner_alert",
         nowMs: nowProvider().getTime(),
@@ -305,6 +465,7 @@ export function createReceptionistServer(
 
   // 5. Automatic Turnkey Missed-Call SMS Failover (on ConversationRelay timeout/error)
   app.post("/twilio/voice/failover", async (req, res) => {
+    const runtime = runtimeFromRequest(req);
     const callerPhone = String(req.body?.From ?? "+447700900000");
     const callSid = String(req.body?.CallSid ?? `CA_failover_${Date.now()}`);
     const callStatus = String(req.body?.CallStatus ?? "failed");
@@ -326,17 +487,21 @@ export function createReceptionistServer(
         },
       ];
       if (!existing.booked && (callStatus !== "completed" || relayError)) {
-        const sent = await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+        const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
         existing.smsSentIds = [...(existing.smsSentIds ?? []), sent.id];
         existing.unbookedReason =
           existing.unbookedReason ?? "Failover triggered after conversation — missed-call SMS sent";
       }
+      existing.clientId = existing.clientId ?? runtime.clientId;
+      existing.companyName = existing.companyName ?? runtime.companyName;
       store.upsertCall(existing);
     } else if (callStatus !== "completed" || relayError || !existing?.booked) {
-      const sent = await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
       store.upsertCall({
         callSid,
         callerPhone,
+        clientId: runtime.clientId,
+        companyName: runtime.companyName,
         startedAt: nowProvider().toISOString(),
         endedAt: nowProvider().toISOString(),
         durationSeconds: 0,
@@ -348,35 +513,37 @@ export function createReceptionistServer(
         transcript: [],
         smsSentIds: [sent.id],
         fsmSynced: false,
-        estimatedCostGbp: config.spendCap.estimatedCostPerSmsGbp,
+        estimatedCostGbp: runtime.config.spendCap.estimatedCostPerSmsGbp,
       });
     }
 
-    res.type("text/xml").send(buildFailoverVoiceTwiml(config));
+    res.type("text/xml").send(buildFailoverVoiceTwiml(runtime.config));
   });
 
   // 6. Voice Status Callback
   app.post("/twilio/voice/status", async (req, res) => {
+    const runtime = runtimeFromRequest(req);
     const callStatus = String(req.body?.CallStatus ?? "");
     const callerPhone = req.body?.From ? String(req.body.From) : undefined;
     if ((callStatus === "failed" || callStatus === "busy" || callStatus === "no-answer") && callerPhone) {
-      await sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
     }
     res.status(204).end();
   });
 
   // 7. Inbound SMS Webhook — "On the Tools" Override Commands (ON / OFF / AI ON 1H / BUSY 2H)
   app.post("/twilio/sms/incoming", async (req, res) => {
+    const runtime = runtimeFromRequest(req);
     const from = String(req.body?.From ?? "");
     const body = String(req.body?.Body ?? "");
     const result = modeManager.handleSmsOverrideCommand(
       from,
       body,
-      config,
+      runtime.config,
       nowProvider().getTime()
     );
     if (result.accepted) {
-      await sms.sendSms({
+      await runtime.sms.sendSms({
         to: from,
         body: result.reply,
         purpose: "override_reply",
@@ -386,14 +553,24 @@ export function createReceptionistServer(
     res.json(result);
   });
 
+  const uploadConfigForCall = (callSid: string): ResolvedConfig => {
+    const record = store.getCall(callSid);
+    if (record?.clientId) {
+      const client = store.getClient(record.clientId);
+      if (client) return runtimeForClient(client).config;
+    }
+    return runtimeFromCallSid(callSid).config;
+  };
+
   // 8. Mobile-Friendly Caller Photo & Postcode/Address Upload Page
   app.get("/upload/:callSid", (req, res) => {
     const callSid = String(req.params.callSid ?? "").slice(0, 80);
+    const callConfig = uploadConfigForCall(callSid);
     const mode = req.query.mode === "postcode" ? "postcode" : "photo";
     const promptText =
       mode === "postcode"
         ? "Pop your UK postcode and address below (and any helpful photo if you have one):"
-        : config.pack.photoUploadPrompt ??
+        : callConfig.pack.photoUploadPrompt ??
           "Upload a photo or helpful notes ahead of your appointment:";
 
     const html = `<!doctype html>
@@ -401,7 +578,7 @@ export function createReceptionistServer(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${escHtml(config.companyName)} — Upload Photo &amp; Details</title>
+  <title>${escHtml(callConfig.companyName)} — Upload Photo &amp; Details</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 20px; background: #f5f7fa; color: #1a202c; }
     .card { max-width: 480px; margin: 0 auto; background: #fff; border-radius: 12px; padding: 22px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
@@ -415,7 +592,7 @@ export function createReceptionistServer(
 </head>
 <body>
   <div class="card">
-    <h1>${escHtml(config.companyName)}</h1>
+    <h1>${escHtml(callConfig.companyName)}</h1>
     <p>${escHtml(promptText)}</p>
     <form id="uploadForm" method="POST" action="/upload/${encodeURIComponent(callSid)}">
       <label for="postcode">UK Postcode (optional)</label>
@@ -426,7 +603,7 @@ export function createReceptionistServer(
       <input id="photo" name="photo" type="file" accept="image/*" />
       <label for="note">Extra Notes (optional)</label>
       <textarea id="note" name="note" rows="3" placeholder="Fault code, boiler model, or access info"></textarea>
-      <button type="submit">Send to ${escHtml(config.ownerName)}</button>
+      <button type="submit">Send to ${escHtml(callConfig.ownerName)}</button>
       <div id="status"></div>
     </form>
   </div>
@@ -480,6 +657,7 @@ export function createReceptionistServer(
       res.status(400).json({ error: "Invalid callSid" });
       return;
     }
+    const callConfig = uploadConfigForCall(callSid);
 
     const body = (req.body ?? {}) as {
       filename?: string;
@@ -539,7 +717,7 @@ export function createReceptionistServer(
     }
 
     if (body.postcode && String(body.postcode).trim()) {
-      const pc = checkPostcodeServiceArea(String(body.postcode).trim(), config.postcodeRouting);
+      const pc = checkPostcodeServiceArea(String(body.postcode).trim(), callConfig.postcodeRouting);
       if (pc.normalisedPostcode) {
         record.postcode = pc.normalisedPostcode;
         record.postcodeZone = pc.zone;
@@ -610,7 +788,145 @@ export function createReceptionistServer(
     res.json(await businessHub.summarizeGoogleAds(hubBody(req)));
   });
 
-  // 10. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
+  const clientBody = (req: Request): Record<string, unknown> =>
+    req.body && typeof req.body === "object" && !Array.isArray(req.body)
+      ? (req.body as Record<string, unknown>)
+      : {};
+
+  const sendClientError = (res: Response, err: unknown) => {
+    if (err instanceof ClientValidationError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    const message = err instanceof Error ? err.message : "Could not save that client.";
+    res.status(400).json({ error: message });
+  };
+
+  const assertDedicatedNumber = (twilioNumber: string | undefined, exceptClientId?: string) => {
+    if (!twilioNumber) return;
+    if (phonesMatch(twilioNumber, sharedDemoNumber)) {
+      throw new ClientValidationError(
+        "That number is the shared demo line. Leave this blank until they have their own UK Twilio number."
+      );
+    }
+    if (store.dedicatedNumberTaken(twilioNumber, exceptClientId)) {
+      throw new ClientValidationError("That Twilio number is already assigned to another client.");
+    }
+  };
+
+  // 10. Multi-client admin APIs
+  app.get("/api/clients", (req, res) => {
+    const origin = requestOrigin(req, config.publicBaseUrl);
+    res.json({
+      clients: store.listClients(),
+      activeDemoClientId: store.getActiveDemoClientId(),
+      presets: TRADE_PRESETS.map((p) => ({
+        id: p.id,
+        label: p.label,
+        industryPack: p.industryPack,
+        openingHours: p.openingHours,
+        greeting: p.greeting,
+        services: p.services,
+      })),
+      webhooks: webhookUrls(origin),
+    });
+  });
+
+  app.get("/api/clients/presets", (_req, res) => {
+    res.json({ presets: TRADE_PRESETS });
+  });
+
+  app.post("/api/clients", (req, res) => {
+    try {
+      const body = clientBody(req);
+      const dedicated = optionalDedicatedNumber(body.twilioNumber);
+      assertDedicatedNumber(dedicated);
+      const company = hydrateCompanyConfig({
+        input: body,
+        template: templateCompany,
+        sharedTwilioNumber: dedicated ?? sharedDemoNumber,
+      });
+      const nowIso = nowProvider().toISOString();
+      const profile: ClientProfile = {
+        id: `client_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        twilioNumber: dedicated,
+        productTier: parseProductTier(body.productTier),
+        isDefault: false,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        config: company,
+      };
+      store.upsertClient(profile);
+      invalidateRuntime(profile.id);
+      res.status(201).json({ client: profile });
+    } catch (err) {
+      sendClientError(res, err);
+    }
+  });
+
+  app.put("/api/clients/:id", (req, res) => {
+    try {
+      const existing = store.getClient(String(req.params.id ?? ""));
+      if (!existing) {
+        res.status(404).json({ error: "That client could not be found." });
+        return;
+      }
+      const body = clientBody(req);
+      let dedicated = existing.twilioNumber;
+      if (body.twilioNumber !== undefined) {
+        dedicated = optionalDedicatedNumber(body.twilioNumber);
+        assertDedicatedNumber(dedicated, existing.id);
+      }
+      const company: CompanyConfig = hydrateCompanyConfig({
+        input: body,
+        template: templateCompany,
+        existing: existing.config,
+        sharedTwilioNumber: dedicated ?? sharedDemoNumber,
+      });
+      const updated: ClientProfile = {
+        ...existing,
+        twilioNumber: dedicated,
+        productTier:
+          body.productTier !== undefined
+            ? parseProductTier(body.productTier)
+            : existing.productTier ?? "ai_receptionist",
+        updatedAt: nowProvider().toISOString(),
+        config: company,
+      };
+      store.upsertClient(updated);
+      invalidateRuntime(updated.id);
+      res.json({ client: updated });
+    } catch (err) {
+      sendClientError(res, err);
+    }
+  });
+
+  app.delete("/api/clients/:id", (req, res) => {
+    const result = store.deleteClient(String(req.params.id ?? ""));
+    if (!result.ok) {
+      const status = result.error.includes("could not be found") ? 404 : 400;
+      res.status(status).json({ error: result.error });
+      return;
+    }
+    invalidateRuntime(String(req.params.id ?? ""));
+    res.json({ ok: true, activeDemoClientId: store.getActiveDemoClientId() });
+  });
+
+  app.post("/api/clients/:id/set-demo", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    store.setActiveDemoClientId(client.id);
+    res.json({
+      ok: true,
+      activeDemoClientId: client.id,
+      companyName: client.config.companyName,
+    });
+  });
+
+  // 11. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
   app.get("/api/calls", (req, res) => {
     const category = req.query.category ? String(req.query.category) : undefined;
     res.json({ calls: store.listCalls(category) });
@@ -636,13 +952,18 @@ export function createReceptionistServer(
     res.json(store.runRetentionPurge(nowProvider().getTime()));
   });
 
-  // 11. Read-Only Mobile-Friendly Buyer Dashboard
-  app.get("/dashboard", (_req, res) => {
+  // 12. Laptop-friendly multi-client dashboard
+  app.get("/dashboard", (req, res) => {
+    const origin = requestOrigin(req, config.publicBaseUrl);
     const html = renderDashboardHtml({
       config,
       calls: store.listCalls(),
       unbookedLeads: store.getUnbookedLeads(),
       spend: store.getSpendStatus(nowProvider()),
+      clients: store.listClients(),
+      activeDemoClientId: store.getActiveDemoClientId(),
+      webhooks: webhookUrls(origin),
+      demoNumberDisplay: "07427 135 413",
     });
     res.type("text/html").send(html);
   });
@@ -654,6 +975,25 @@ export function createReceptionistServer(
     orchestrator,
     modeManager,
     transferService,
+    resolveRuntime: (msg) => {
+      if (msg.customParameters?.clientId) {
+        const client = store.getClient(msg.customParameters.clientId);
+        if (client) {
+          const runtime = runtimeForClient(client);
+          if (msg.callSid) callClientMap.set(msg.callSid, runtime.clientId);
+          return runtime;
+        }
+      }
+      if (msg.callSid && callClientMap.has(msg.callSid)) {
+        const mapped = store.getClient(callClientMap.get(msg.callSid)!);
+        if (mapped) return runtimeForClient(mapped);
+      }
+      const dialled = msg.to ?? msg.called;
+      const resolved = store.resolveClientForCall(dialled, sharedDemoNumber);
+      const runtime = runtimeForClient(resolved.client);
+      if (msg.callSid) callClientMap.set(msg.callSid, runtime.clientId);
+      return runtime;
+    },
   });
 
   return {
@@ -669,3 +1009,6 @@ export function createReceptionistServer(
     transferService,
   };
 }
+
+// Keep path available for tests that resolve packs relative to repo root.
+export const DEFAULT_PACKS_DIR = path.resolve("config/packs");

@@ -1,18 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { CallRecord, ResolvedConfig, SpendStatus } from "../types/index.js";
+import type {
+  CallRecord,
+  ClientProfile,
+  CompanyConfig,
+  ProductTier,
+  ResolvedConfig,
+  SpendStatus,
+} from "../types/index.js";
+import { toCompanyConfig } from "../config/loader.js";
+import { normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
 
 export interface StorePersistenceState {
   calls: CallRecord[];
   spendByMonthGbp: Record<string, number>;
   spendWarningAlertedMonth: Record<string, boolean>;
+  clients: ClientProfile[];
+  activeDemoClientId: string | null;
 }
+
+export const DEFAULT_CLIENT_ID = "default";
 
 export class ReceptionistStore {
   private state: StorePersistenceState = {
     calls: [],
     spendByMonthGbp: {},
     spendWarningAlertedMonth: {},
+    clients: [],
+    activeDemoClientId: null,
   };
   private readonly filePath?: string;
   private readonly config: ResolvedConfig;
@@ -33,6 +48,13 @@ export class ReceptionistStore {
           calls: loaded.calls ?? [],
           spendByMonthGbp: loaded.spendByMonthGbp ?? {},
           spendWarningAlertedMonth: loaded.spendWarningAlertedMonth ?? {},
+          clients: Array.isArray(loaded.clients)
+            ? loaded.clients.map((client) => ({
+                ...client,
+                productTier: client.productTier === "text_back" ? "text_back" : "ai_receptionist",
+              }))
+            : [],
+          activeDemoClientId: loaded.activeDemoClientId ?? null,
         };
       } catch {
         // start fresh if corrupted
@@ -65,10 +87,153 @@ export class ReceptionistStore {
     return this.state.calls.filter((c) => c.category === filterCategory);
   }
 
-  findRecentCallerHistory(callerPhone: string): CallRecord | undefined {
-    return this.state.calls.find(
-      (c) => c.callerPhone === callerPhone && c.category !== "Spam"
+  findRecentCallerHistory(callerPhone: string, clientId?: string): CallRecord | undefined {
+    return this.state.calls.find((c) => {
+      if (c.callerPhone !== callerPhone || c.category === "Spam") return false;
+      if (!clientId) return true;
+      return !c.clientId || c.clientId === clientId;
+    });
+  }
+
+  seedDefaultClientIfEmpty(now = new Date()): ClientProfile {
+    if (this.state.clients.length === 0) {
+      const nowIso = now.toISOString();
+      const company = toCompanyConfig(this.config);
+      const dedicated = normaliseUkPhoneToE164(company.twilioNumber) ?? undefined;
+      const seeded: ClientProfile = {
+        id: DEFAULT_CLIENT_ID,
+        twilioNumber: dedicated,
+        productTier: "ai_receptionist",
+        isDefault: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        config: company,
+      };
+      this.state.clients = [seeded];
+      this.state.activeDemoClientId = seeded.id;
+      this.persist();
+      return seeded;
+    }
+
+    if (!this.state.clients.some((c) => c.isDefault)) {
+      this.state.clients[0].isDefault = true;
+    }
+    const defaultClient = this.getDefaultClient();
+    if (
+      this.state.activeDemoClientId &&
+      !this.state.clients.some((c) => c.id === this.state.activeDemoClientId)
+    ) {
+      this.state.activeDemoClientId = defaultClient?.id ?? null;
+      this.persist();
+    } else if (!this.state.activeDemoClientId && defaultClient) {
+      this.state.activeDemoClientId = defaultClient.id;
+      this.persist();
+    }
+    return defaultClient ?? this.state.clients[0];
+  }
+
+  private withTier(client: ClientProfile): ClientProfile {
+    return {
+      ...client,
+      productTier: client.productTier === "text_back" ? "text_back" : "ai_receptionist",
+      config: { ...client.config },
+    };
+  }
+
+  listClients(): ClientProfile[] {
+    return this.state.clients.map((c) => this.withTier(c));
+  }
+
+  getClient(id: string): ClientProfile | undefined {
+    const found = this.state.clients.find((c) => c.id === id);
+    return found ? this.withTier(found) : undefined;
+  }
+
+  clientProductTier(client: ClientProfile | undefined): ProductTier {
+    return client?.productTier === "text_back" ? "text_back" : "ai_receptionist";
+  }
+
+  getDefaultClient(): ClientProfile | undefined {
+    return this.state.clients.find((c) => c.isDefault) ?? this.state.clients[0];
+  }
+
+  getActiveDemoClientId(): string | null {
+    return this.state.activeDemoClientId;
+  }
+
+  getActiveDemoClient(): ClientProfile | undefined {
+    if (!this.state.activeDemoClientId) return undefined;
+    return this.getClient(this.state.activeDemoClientId);
+  }
+
+  findClientByTwilioNumber(rawNumber: unknown): ClientProfile | undefined {
+    const normalised = normaliseUkPhoneToE164(rawNumber);
+    if (!normalised) return undefined;
+    return this.state.clients.find((c) => c.twilioNumber && phonesMatch(c.twilioNumber, normalised));
+  }
+
+  /**
+   * Resolve which client should answer a call:
+   * 1. Dedicated Twilio number match on To/Called
+   * 2. Active demo client on the shared demo number
+   * 3. Default seeded client / COMPANY_CONFIG_PATH fallback
+   */
+  resolveClientForCall(
+    dialledNumber?: unknown,
+    sharedDemoNumber?: unknown
+  ): {
+    client: ClientProfile | undefined;
+    reason: "twilio_number" | "active_demo" | "default";
+  } {
+    const dialled = normaliseUkPhoneToE164(dialledNumber);
+    const shared = normaliseUkPhoneToE164(sharedDemoNumber);
+    const isSharedDemoLine = Boolean(dialled && shared && dialled === shared);
+    if (!isSharedDemoLine) {
+      const byNumber = this.findClientByTwilioNumber(dialledNumber);
+      if (byNumber) return { client: byNumber, reason: "twilio_number" };
+    }
+    const demo = this.getActiveDemoClient();
+    if (demo) return { client: demo, reason: "active_demo" };
+    return { client: this.getDefaultClient(), reason: "default" };
+  }
+
+  upsertClient(profile: ClientProfile): ClientProfile {
+    const idx = this.state.clients.findIndex((c) => c.id === profile.id);
+    if (idx >= 0) this.state.clients[idx] = profile;
+    else this.state.clients.push(profile);
+    this.persist();
+    return profile;
+  }
+
+  setActiveDemoClientId(id: string | null): void {
+    this.state.activeDemoClientId = id;
+    this.persist();
+  }
+
+  deleteClient(id: string): { ok: true } | { ok: false; error: string } {
+    const client = this.state.clients.find((c) => c.id === id);
+    if (!client) return { ok: false, error: "That client could not be found." };
+    if (client.isDefault) return { ok: false, error: "The original default client cannot be deleted." };
+    this.state.clients = this.state.clients.filter((c) => c.id !== id);
+    if (this.state.activeDemoClientId === id) {
+      this.state.activeDemoClientId = this.getDefaultClient()?.id ?? null;
+    }
+    this.persist();
+    return { ok: true };
+  }
+
+  dedicatedNumberTaken(number: string, exceptClientId?: string): boolean {
+    return this.state.clients.some(
+      (c) => c.id !== exceptClientId && c.twilioNumber && phonesMatch(c.twilioNumber, number)
     );
+  }
+
+  updateDefaultCompanyConfig(config: CompanyConfig): void {
+    const def = this.state.clients.find((c) => c.isDefault);
+    if (!def) return;
+    def.config = config;
+    def.updatedAt = new Date().toISOString();
+    this.persist();
   }
 
   getUnbookedLeads(): CallRecord[] {
