@@ -1,4 +1,5 @@
-import type { CallRecord, ResolvedConfig, SpendStatus } from "../types/index.js";
+import type { CallRecord, ClientProfile, ResolvedConfig, SpendStatus } from "../types/index.js";
+import { TRADE_PRESETS } from "../clients/presets.js";
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -16,14 +17,41 @@ function computeAverageServiceValueGbp(config: ResolvedConfig): number {
   return Math.round(priced.reduce((sum, p) => sum + p, 0) / priced.length);
 }
 
+function productLabel(client: ClientProfile): string {
+  return client.productTier === "text_back" ? "Missed-Call Text-Back Kit" : "Managed AI Receptionist";
+}
+
+function industryLabel(client: ClientProfile): string {
+  const pack = client.config.industryPack;
+  const preset = TRADE_PRESETS.find((p) => p.industryPack === pack);
+  if (pack === "hvac-uk") return "Heating & Plumbing";
+  if (pack === "salon-uk") return "Hair & Barber Shop";
+  if (pack === "garage-uk") return "Garage & MOT";
+  if (pack === "dental-uk") return "Dental / Clinic";
+  return preset?.label ?? "Local business";
+}
+
 export function renderDashboardHtml(params: {
   config: ResolvedConfig;
   calls: CallRecord[];
   unbookedLeads: CallRecord[];
   spend: SpendStatus;
+  clients?: ClientProfile[];
+  activeDemoClientId?: string | null;
+  webhooks?: { voiceIncoming: string; voiceStatus: string; smsIncoming: string };
+  demoNumberDisplay?: string;
 }): string {
   const { config, calls, unbookedLeads, spend } = params;
+  const clients = params.clients ?? [];
+  const activeDemoClientId = params.activeDemoClientId ?? null;
+  const webhooks = params.webhooks ?? {
+    voiceIncoming: `${config.publicBaseUrl}/twilio/voice/incoming`,
+    voiceStatus: `${config.publicBaseUrl}/twilio/voice/status`,
+    smsIncoming: `${config.publicBaseUrl}/twilio/sms/incoming`,
+  };
+  const demoNumberDisplay = params.demoNumberDisplay ?? "07427 135 413";
   const pct = Math.min(100, Math.round(spend.ratio * 100));
+  const activeDemo = clients.find((c) => c.id === activeDemoClientId);
 
   const bookedCount = calls.filter((c) => c.booked).length;
   const avgServiceValueGbp = computeAverageServiceValueGbp(config);
@@ -35,7 +63,7 @@ export function renderDashboardHtml(params: {
 
   const callRows =
     calls.length === 0
-      ? '<tr><td colspan="7" style="text-align:center;color:#666;">No calls logged yet.</td></tr>'
+      ? '<tr><td colspan="8" style="text-align:center;color:#666;">No calls logged yet.</td></tr>'
       : calls
           .map((c) => {
             const angerBadge =
@@ -51,6 +79,7 @@ export function renderDashboardHtml(params: {
                 : "—";
             return `<tr>
         <td><strong>${esc(c.category)}</strong>${angerBadge}</td>
+        <td>${esc(c.companyName ?? "—")}</td>
         <td>${esc(c.callerName ?? "Unknown")}<br><small>${esc(c.callerPhone)}</small></td>
         <td>${esc(c.postcode ?? "—")}</td>
         <td>${esc(c.serviceRequested ?? "—")}</td>
@@ -71,6 +100,66 @@ export function renderDashboardHtml(params: {
           )
           .join("")}</ul>`;
 
+  const clientCards =
+    clients.length === 0
+      ? "<p>No clients yet. Use Add New Client to set up the first shop.</p>"
+      : clients
+          .map((client) => {
+            const live = client.id === activeDemoClientId;
+            const numberLabel = client.twilioNumber
+              ? esc(client.twilioNumber)
+              : "Using Demo Number";
+            return `<article class="client-card" data-client-id="${esc(client.id)}">
+        <div class="client-card-top">
+          <div>
+            <h3>${esc(client.config.companyName)}</h3>
+            <p class="muted">${esc(industryLabel(client))} · ${esc(client.config.ownerName)}</p>
+            <p class="muted">${esc(productLabel(client))}</p>
+          </div>
+          ${live ? '<span class="badge badge-live">Live on Demo Number</span>' : ""}
+        </div>
+        <p><strong>Phone line:</strong> ${numberLabel}</p>
+        <p class="muted">Hours: ${esc(client.config.businessHours.start)}–${esc(client.config.businessHours.end)}</p>
+        <div class="btn-row">
+          <button type="button" class="btn" data-action="edit" data-id="${esc(client.id)}">Edit</button>
+          ${
+            client.isDefault
+              ? ""
+              : `<button type="button" class="btn btn-danger" data-action="delete" data-id="${esc(client.id)}">Delete</button>`
+          }
+          ${
+            live
+              ? ""
+              : `<button type="button" class="btn btn-live" data-action="set-demo" data-id="${esc(client.id)}">Test Live on Demo Number</button>`
+          }
+          ${
+            client.productTier === "text_back"
+              ? `<button type="button" class="btn btn-primary" data-action="upgrade" data-id="${esc(client.id)}">Upgrade to AI Receptionist</button>`
+              : ""
+          }
+        </div>
+        <div class="webhook-row">
+          <button type="button" class="btn btn-copy" data-copy="${esc(webhooks.voiceIncoming)}">Copy Voice Incoming</button>
+          <button type="button" class="btn btn-copy" data-copy="${esc(webhooks.voiceStatus)}">Copy Voice Status</button>
+          <button type="button" class="btn btn-copy" data-copy="${esc(webhooks.smsIncoming)}">Copy SMS Incoming</button>
+        </div>
+      </article>`;
+          })
+          .join("");
+
+  const presetButtons = TRADE_PRESETS.map(
+    (p) =>
+      `<button type="button" class="preset-btn" data-preset="${esc(p.id)}">${esc(p.label)}</button>`
+  ).join("");
+
+  const boot = JSON.stringify({
+    clients,
+    activeDemoClientId,
+    webhooks,
+    presets: TRADE_PRESETS,
+    demoNumberDisplay,
+  }).replace(/</g, "\\u003c");
+
   return `<!doctype html>
 <html lang="en-GB">
 <head>
@@ -85,61 +174,477 @@ export function renderDashboardHtml(params: {
     .kpi-label { font-size: 12px; color: #4a5568; text-transform: uppercase; letter-spacing: 0.04em; }
     .kpi-value { font-size: 26px; font-weight: 700; margin-top: 6px; color: #1a202c; }
     .kpi-sub { font-size: 12px; color: #718096; margin-top: 4px; }
-    h1, h2 { margin-top: 0; }
+    h1, h2, h3 { margin-top: 0; }
     table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e2e8f0; }
     .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; background: #edf2f7; font-size: 12px; }
     .badge-angry { background: #fed7d7; color: #9b2c2c; font-weight: 600; }
     .badge-warn { background: #feebc8; color: #9c4221; font-weight: 600; }
     .badge-photo { background: #ebf8ff; color: #2b6cb0; font-weight: 600; }
+    .badge-live { background: #c6f6d5; color: #22543d; font-weight: 700; }
     .bar { height: 10px; background: #e2e8f0; border-radius: 5px; overflow: hidden; margin-top: 6px; }
     .bar-fill { height: 100%; background: ${spend.capReached ? "#e53e3e" : spend.warningTriggered ? "#dd6b20" : "#3182ce"}; width: ${pct}%; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .tab-btn { border: 0; background: #e2e8f0; color: #1a202c; padding: 12px 16px; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+    .tab-btn.active { background: #2b6cb0; color: #fff; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .muted { color: #4a5568; }
+    .btn-row, .webhook-row, .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .btn, .preset-btn { border: 0; border-radius: 8px; padding: 10px 12px; font-size: 14px; font-weight: 600; cursor: pointer; background: #edf2f7; }
+    .btn-primary { background: #2b6cb0; color: #fff; }
+    .btn-live { background: #276749; color: #fff; }
+    .btn-danger { background: #c53030; color: #fff; }
+    .btn-copy { background: #2c5282; color: #fff; }
+    .preset-btn { background: #ebf8ff; color: #2a4365; }
+    .preset-btn.active { background: #2b6cb0; color: #fff; }
+    .client-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+    .client-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; background: #fff; }
+    .client-card-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+    input[type="text"], textarea, select { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 8px; font-size: 15px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .service-row { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 8px; margin-bottom: 8px; }
+    .steps { display: grid; gap: 14px; }
+    .step { border-left: 4px solid #2b6cb0; padding: 4px 0 4px 14px; }
+    .banner { background: #ebf8ff; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+    #formStatus, #pageStatus { margin-top: 10px; font-weight: 600; }
+    @media (max-width: 720px) {
+      .service-row { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>${esc(config.companyName)} — AI Receptionist</h1>
-    <span class="badge">Pack: ${esc(config.pack.name)}</span>
+    <h1>${esc(activeDemo?.config.companyName ?? config.companyName)} — AI Receptionist</h1>
+    <span class="badge" id="packBadge">Pack: ${esc(activeDemo ? (activeDemo.config.industryPack === "hvac-uk" ? "UK Heating, Plumbing & Gas" : activeDemo.config.industryPack === "salon-uk" ? "UK Hair, Beauty & Aesthetics Salon" : activeDemo.config.industryPack === "garage-uk" ? "UK Garage, MOT & Vehicle Servicing" : activeDemo.config.industryPack === "dental-uk" ? "UK Dental Practice" : "Universal UK Service & General Business") : config.pack.name)}</span>
     <span class="badge">Voice: ${esc(config.voice.ttsProvider)} (${esc(config.voice.language)})</span>
     <span class="badge">Retention: ${config.retention.audioDays}d audio/transcript</span>
+    <span class="badge">Demo number: ${esc(demoNumberDisplay)}</span>
   </div>
 
-  <div class="kpi-grid">
-    <div class="kpi">
-      <div class="kpi-label">Est. Recovered Revenue</div>
-      <div class="kpi-value">£${estimatedRecoveredRevenueGbp}</div>
-      <div class="kpi-sub">${bookedCount} booking${bookedCount === 1 ? "" : "s"} × £${avgServiceValueGbp} avg job</div>
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-tab="calls">Live Calls</button>
+    <button type="button" class="tab-btn" data-tab="clients">Clients &amp; Add New Client</button>
+    <button type="button" class="tab-btn" data-tab="walkthrough">In-Shop Walkthrough</button>
+  </div>
+  <div id="pageStatus" class="muted"></div>
+
+  <section id="tab-calls" class="tab-panel active">
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Est. Recovered Revenue</div>
+        <div class="kpi-value">£${estimatedRecoveredRevenueGbp}</div>
+        <div class="kpi-sub">${bookedCount} booking${bookedCount === 1 ? "" : "s"} × £${avgServiceValueGbp} avg job</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Spam Blocked</div>
+        <div class="kpi-value">${spamBlockedCount}</div>
+        <div class="kpi-sub">Robocalls &amp; sales filtered</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">De-escalated Callers</div>
+        <div class="kpi-value">${angryDeescalatedCount}</div>
+        <div class="kpi-sub">Angry / frustrated handled calmly</div>
+      </div>
     </div>
-    <div class="kpi">
-      <div class="kpi-label">Spam Blocked</div>
-      <div class="kpi-value">${spamBlockedCount}</div>
-      <div class="kpi-sub">Robocalls &amp; sales filtered</div>
+
+    <div class="card">
+      <h2>Monthly Spend-Cap Guard (GBP)</h2>
+      <p>£${spend.totalGbp.toFixed(2)} of £${spend.monthlyLimitGbp.toFixed(2)} (${pct}%) ${spend.capReached ? "— <strong>CAP REACHED (Failover Mode Active)</strong>" : spend.warningTriggered ? "— <strong>80% Warning Triggered</strong>" : ""}</p>
+      <div class="bar"><div class="bar-fill"></div></div>
     </div>
-    <div class="kpi">
-      <div class="kpi-label">De-escalated Callers</div>
-      <div class="kpi-value">${angryDeescalatedCount}</div>
-      <div class="kpi-sub">Angry / frustrated handled calmly</div>
+
+    <div class="card">
+      <h2>Unbooked-Lead Recovery (${unbookedLeads.length})</h2>
+      ${unbookedRows}
     </div>
-  </div>
 
-  <div class="card">
-    <h2>Monthly Spend-Cap Guard (GBP)</h2>
-    <p>£${spend.totalGbp.toFixed(2)} of £${spend.monthlyLimitGbp.toFixed(2)} (${pct}%) ${spend.capReached ? "— <strong>CAP REACHED (Failover Mode Active)</strong>" : spend.warningTriggered ? "— <strong>80% Warning Triggered</strong>" : ""}</p>
-    <div class="bar"><div class="bar-fill"></div></div>
-  </div>
+    <div class="card">
+      <h2>Recent Calls (${calls.length})</h2>
+      <table>
+        <thead><tr><th>Category</th><th>Business</th><th>Caller</th><th>Postcode</th><th>Service</th><th>Status</th><th>Photos</th><th>Est. Cost</th></tr></thead>
+        <tbody>${callRows}</tbody>
+      </table>
+    </div>
+  </section>
 
-  <div class="card">
-    <h2>Unbooked-Lead Recovery (${unbookedLeads.length})</h2>
-    ${unbookedRows}
-  </div>
+  <section id="tab-clients" class="tab-panel">
+    <div class="card">
+      <div class="client-card-top">
+        <div>
+          <h2>Clients &amp; Add New Client</h2>
+          <p class="muted">Add a shop in about a minute. No coding. Then test them live on ${esc(demoNumberDisplay)}.</p>
+        </div>
+        <button type="button" class="btn btn-primary" id="addClientBtn">+ Add New Client</button>
+      </div>
+      <div class="banner">
+        Currently answering the demo number as: <strong id="activeDemoName">${esc(activeDemo?.config.companyName ?? config.companyName)}</strong>
+      </div>
+      <div id="clientGrid" class="client-grid">${clientCards}</div>
+    </div>
 
-  <div class="card">
-    <h2>Recent Calls (${calls.length})</h2>
-    <table>
-      <thead><tr><th>Category</th><th>Caller</th><th>Postcode</th><th>Service</th><th>Status</th><th>Photos</th><th>Est. Cost</th></tr></thead>
-      <tbody>${callRows}</tbody>
-    </table>
-  </div>
+    <div class="card" id="clientFormCard" hidden>
+      <h2 id="formTitle">Add New Client</h2>
+      <p class="muted">Pick a trade preset, then change the shop name, owner mobile, area, and prices.</p>
+      <div class="preset-row" id="presetRow">${presetButtons}</div>
+      <label>Product</label>
+      <div class="preset-row" id="productRow">
+        <button type="button" class="preset-btn" data-product="text_back">Missed-Call Text-Back Kit</button>
+        <button type="button" class="preset-btn active" data-product="ai_receptionist">Managed AI Receptionist</button>
+      </div>
+      <form id="clientForm">
+        <input type="hidden" id="productTier" value="ai_receptionist" />
+        <input type="hidden" id="clientId" />
+        <input type="hidden" id="presetId" />
+        <div class="form-grid">
+          <div>
+            <label for="companyName">Business name</label>
+            <input id="companyName" name="companyName" type="text" required placeholder="e.g. Paignton Plumbing Ltd" />
+          </div>
+          <div>
+            <label for="ownerName">Owner name</label>
+            <input id="ownerName" name="ownerName" type="text" placeholder="e.g. Sarah Jones" />
+          </div>
+          <div>
+            <label for="ownerPhone">Owner mobile</label>
+            <input id="ownerPhone" name="ownerPhone" type="text" required placeholder="e.g. 07700 900123" />
+          </div>
+          <div>
+            <label for="serviceArea">Town or postcodes covered</label>
+            <input id="serviceArea" name="serviceArea" type="text" placeholder="e.g. TQ3, TQ4, Paignton" />
+          </div>
+          <div>
+            <label for="openingHours">Opening hours</label>
+            <input id="openingHours" name="openingHours" type="text" placeholder="e.g. Mon-Fri 08:00-18:00" />
+          </div>
+          <div>
+            <label for="twilioNumber">Own UK Twilio number (optional)</label>
+            <input id="twilioNumber" name="twilioNumber" type="text" placeholder="Leave blank to use the demo number" />
+          </div>
+        </div>
+        <label for="greeting">Greeting (optional)</label>
+        <textarea id="greeting" name="greeting" rows="2" placeholder="Leave blank to use the preset greeting"></textarea>
+        <label>Services, prices and appointment length</label>
+        <div id="servicesBox"></div>
+        <button type="button" class="btn" id="addServiceBtn">+ Add another service</button>
+        <div class="btn-row">
+          <button type="submit" class="btn btn-primary" id="saveClientBtn">Save client</button>
+          <button type="button" class="btn" id="cancelFormBtn">Cancel</button>
+        </div>
+        <div id="formStatus"></div>
+      </form>
+    </div>
+  </section>
+
+  <section id="tab-walkthrough" class="tab-panel">
+    <div class="card">
+      <h2>In-Shop Walkthrough</h2>
+      <p>A simple 4-step checklist for walking into a local shop or trade business with your laptop.</p>
+      <div class="steps">
+        <div class="step">
+          <h3>1. 60-Second Setup</h3>
+          <p>Open <strong>Clients &amp; Add New Client</strong>, tap <strong>+ Add New Client</strong>, pick a trade preset, then enter the shop name, opening hours, top services, and the owner’s mobile.</p>
+        </div>
+        <div class="step">
+          <h3>2. Live Demo on the Spot</h3>
+          <p>On their client card, tap <strong>Test Live on Demo Number</strong>. Ask the owner to call <strong>${esc(demoNumberDisplay)}</strong> from their own phone. If they chose the Text-Back Kit, they should get the missed-call text. If they chose the AI Receptionist, they can try booking a job or changing a time.</p>
+        </div>
+        <div class="step">
+          <h3>3. Simple UK Pricing Guide</h3>
+          <p><strong>Step 1 — Entry:</strong> Missed-Call Text-Back Kit at £79 or £300 one-off.</p>
+          <p><strong>Step 2 — Full product:</strong> Managed AI Receptionist at £99–£199 a month, with the option to credit or waive setup on a 3-month commitment.</p>
+        </div>
+        <div class="step">
+          <h3>4. Go Live on Their Own Number</h3>
+          <p>When they sign up, add their UK Twilio number on the client card. Copy the 3 webhook links (Voice Incoming, Voice Status, SMS Incoming) and paste them into Twilio — or ask Grok Bot to wire it — then make one test call.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <script id="dashboard-boot" type="application/json">${boot}</script>
+  <script>
+    const boot = JSON.parse(document.getElementById("dashboard-boot").textContent || "{}");
+    const token = new URLSearchParams(window.location.search).get("token") || "";
+    const state = {
+      clients: boot.clients || [],
+      activeDemoClientId: boot.activeDemoClientId || null,
+      webhooks: boot.webhooks || {},
+      presets: boot.presets || [],
+    };
+
+    function authHeaders(extra) {
+      const headers = Object.assign({ "content-type": "application/json" }, extra || {});
+      if (token) headers.authorization = "Bearer " + token;
+      return headers;
+    }
+
+    function setStatus(id, message, isError) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = message || "";
+      el.style.color = isError ? "#c53030" : "#276749";
+    }
+
+    function showTab(name) {
+      document.querySelectorAll(".tab-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === name));
+      document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.toggle("active", panel.id === "tab-" + name));
+    }
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => showTab(btn.dataset.tab));
+    });
+
+    function industryLabel(client) {
+      const pack = client.config && client.config.industryPack;
+      if (pack === "hvac-uk") return "Heating & Plumbing";
+      if (pack === "salon-uk") return "Hair & Barber Shop";
+      if (pack === "garage-uk") return "Garage & MOT";
+      if (pack === "dental-uk") return "Dental / Clinic";
+      return "Local business";
+    }
+
+    function packLabel(pack) {
+      if (pack === "hvac-uk") return "UK Heating, Plumbing & Gas";
+      if (pack === "salon-uk") return "UK Hair, Beauty & Aesthetics Salon";
+      if (pack === "garage-uk") return "UK Garage, MOT & Vehicle Servicing";
+      if (pack === "dental-uk") return "UK Dental Practice";
+      return "Universal UK Service & General Business";
+    }
+
+    function renderClients() {
+      const grid = document.getElementById("clientGrid");
+      const active = state.clients.find((c) => c.id === state.activeDemoClientId);
+      const nameEl = document.getElementById("activeDemoName");
+      if (nameEl) nameEl.textContent = active ? active.config.companyName : "the default business";
+      const heading = document.querySelector("h1");
+      if (heading && active) heading.textContent = active.config.companyName + " — AI Receptionist";
+      const packBadge = document.getElementById("packBadge");
+      if (packBadge && active) packBadge.textContent = "Pack: " + packLabel(active.config.industryPack);
+      if (!grid) return;
+      if (!state.clients.length) {
+        grid.innerHTML = "<p>No clients yet. Use Add New Client to set up the first shop.</p>";
+        return;
+      }
+      grid.innerHTML = state.clients.map((client) => {
+        const live = client.id === state.activeDemoClientId;
+        const numberLabel = client.twilioNumber ? client.twilioNumber : "Using Demo Number";
+        return '<article class="client-card">' +
+          '<div class="client-card-top"><div><h3>' + escapeHtml(client.config.companyName) + '</h3>' +
+          '<p class="muted">' + escapeHtml(industryLabel(client)) + " · " + escapeHtml(client.config.ownerName) + "</p>" +
+          '<p class="muted">' + escapeHtml(client.productTier === "text_back" ? "Missed-Call Text-Back Kit" : "Managed AI Receptionist") + "</p></div>" +
+          (live ? '<span class="badge badge-live">Live on Demo Number</span>' : "") +
+          "</div>" +
+          "<p><strong>Phone line:</strong> " + escapeHtml(numberLabel) + "</p>" +
+          '<p class="muted">Hours: ' + escapeHtml((client.config.businessHours && client.config.businessHours.start) || "") + "–" + escapeHtml((client.config.businessHours && client.config.businessHours.end) || "") + "</p>" +
+          '<div class="btn-row">' +
+          '<button type="button" class="btn" data-action="edit" data-id="' + escapeHtml(client.id) + '">Edit</button>' +
+          (client.isDefault ? "" : '<button type="button" class="btn btn-danger" data-action="delete" data-id="' + escapeHtml(client.id) + '">Delete</button>') +
+          (live ? "" : '<button type="button" class="btn btn-live" data-action="set-demo" data-id="' + escapeHtml(client.id) + '">Test Live on Demo Number</button>') +
+          (client.productTier === "text_back" ? '<button type="button" class="btn btn-primary" data-action="upgrade" data-id="' + escapeHtml(client.id) + '">Upgrade to AI Receptionist</button>' : "") +
+          "</div>" +
+          '<div class="webhook-row">' +
+          '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.voiceIncoming || "") + '">Copy Voice Incoming</button>' +
+          '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.voiceStatus || "") + '">Copy Voice Status</button>' +
+          '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.smsIncoming || "") + '">Copy SMS Incoming</button>' +
+          "</div></article>";
+      }).join("");
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    function hoursToText(hours) {
+      if (!hours) return "Mon-Fri 08:00-18:00";
+      const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const days = (hours.days || []).slice().sort((a, b) => a - b);
+      const label = days.length ? names[days[0]] + "-" + names[days[days.length - 1]] : "Mon-Fri";
+      return label + " " + (hours.start || "08:00") + "-" + (hours.end || "18:00");
+    }
+
+    function addServiceRow(service) {
+      const box = document.getElementById("servicesBox");
+      const row = document.createElement("div");
+      row.className = "service-row";
+      row.innerHTML = '<input type="text" class="svc-name" placeholder="Service name" />' +
+        '<input type="text" class="svc-price" placeholder="Price £" />' +
+        '<input type="text" class="svc-duration" placeholder="Minutes" />' +
+        '<button type="button" class="btn btn-danger svc-remove">Remove</button>';
+      row.querySelector(".svc-name").value = service && service.name ? service.name : "";
+      row.querySelector(".svc-price").value = service && service.fixedPriceGbp != null ? String(service.fixedPriceGbp) : (service && service.price != null ? String(service.price) : "");
+      row.querySelector(".svc-duration").value = service && (service.durationMinutes || service.duration) ? String(service.durationMinutes || service.duration) : "60";
+      row.querySelector(".svc-remove").addEventListener("click", () => row.remove());
+      box.appendChild(row);
+    }
+
+    function fillServices(services) {
+      const box = document.getElementById("servicesBox");
+      box.innerHTML = "";
+      (services && services.length ? services : [{ name: "", fixedPriceGbp: "", durationMinutes: 60 }]).forEach(addServiceRow);
+    }
+
+    function applyPreset(presetId) {
+      const preset = state.presets.find((p) => p.id === presetId);
+      if (!preset) return;
+      document.getElementById("presetId").value = preset.id;
+      document.querySelectorAll("#presetRow .preset-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.preset === preset.id));
+      document.getElementById("openingHours").value = hoursToText(preset.openingHours);
+      if (!document.getElementById("greeting").value) {
+        document.getElementById("greeting").placeholder = preset.greeting.replace("{{companyName}}", document.getElementById("companyName").value || "the business");
+      }
+      fillServices(preset.services);
+    }
+
+    function setProductTier(tier) {
+      const value = tier === "text_back" ? "text_back" : "ai_receptionist";
+      document.getElementById("productTier").value = value;
+      document.querySelectorAll("[data-product]").forEach((btn) => btn.classList.toggle("active", btn.dataset.product === value));
+    }
+
+    function openForm(client) {
+      document.getElementById("clientFormCard").hidden = false;
+      document.getElementById("formTitle").textContent = client ? "Edit client" : "Add New Client";
+      document.getElementById("clientId").value = client ? client.id : "";
+      setProductTier(client && client.productTier ? client.productTier : "ai_receptionist");
+      document.getElementById("companyName").value = client ? client.config.companyName : "";
+      document.getElementById("ownerName").value = client ? client.config.ownerName : "";
+      document.getElementById("ownerPhone").value = client ? client.config.ownerMobile : "";
+      document.getElementById("serviceArea").value = client ? (client.config.postcodeRouting.coreOutwardCodes || []).join(", ") : "";
+      document.getElementById("openingHours").value = client ? hoursToText(client.config.businessHours) : "";
+      document.getElementById("twilioNumber").value = client && client.twilioNumber ? client.twilioNumber : "";
+      document.getElementById("greeting").value = client ? client.config.greetingTemplate : "";
+      document.getElementById("presetId").value = "";
+      document.querySelectorAll("#presetRow .preset-btn").forEach((btn) => btn.classList.remove("active"));
+      fillServices(client ? client.config.services : []);
+      setStatus("formStatus", "");
+      showTab("clients");
+      document.getElementById("companyName").focus();
+    }
+
+    function readServices() {
+      return Array.from(document.querySelectorAll("#servicesBox .service-row")).map((row) => ({
+        name: row.querySelector(".svc-name").value,
+        price: row.querySelector(".svc-price").value,
+        duration: row.querySelector(".svc-duration").value,
+      })).filter((s) => s.name.trim());
+    }
+
+    async function refreshClients() {
+      const res = await fetch("/api/clients", { headers: authHeaders() });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Could not load clients");
+      state.clients = json.clients || [];
+      state.activeDemoClientId = json.activeDemoClientId || null;
+      state.webhooks = json.webhooks || state.webhooks;
+      renderClients();
+    }
+
+    document.getElementById("addClientBtn").addEventListener("click", () => openForm(null));
+    document.getElementById("cancelFormBtn").addEventListener("click", () => {
+      document.getElementById("clientFormCard").hidden = true;
+    });
+    document.getElementById("addServiceBtn").addEventListener("click", () => addServiceRow({}));
+    document.querySelectorAll("#presetRow .preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
+    });
+    document.querySelectorAll("[data-product]").forEach((btn) => {
+      btn.addEventListener("click", () => setProductTier(btn.dataset.product));
+    });
+
+    document.getElementById("clientForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = document.getElementById("clientId").value;
+      const payload = {
+        companyName: document.getElementById("companyName").value,
+        ownerName: document.getElementById("ownerName").value,
+        ownerPhone: document.getElementById("ownerPhone").value,
+        serviceArea: document.getElementById("serviceArea").value,
+        postcodes: document.getElementById("serviceArea").value,
+        openingHours: document.getElementById("openingHours").value,
+        greeting: document.getElementById("greeting").value,
+        twilioNumber: document.getElementById("twilioNumber").value,
+        preset: document.getElementById("presetId").value || undefined,
+        industry: document.getElementById("presetId").value || undefined,
+        services: readServices(),
+        productTier: document.getElementById("productTier").value,
+      };
+      setStatus("formStatus", "Saving...");
+      const res = await fetch(id ? "/api/clients/" + encodeURIComponent(id) : "/api/clients", {
+        method: id ? "PUT" : "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setStatus("formStatus", json.error || "Could not save that client.", true);
+        return;
+      }
+      document.getElementById("clientFormCard").hidden = true;
+      await refreshClients();
+      setStatus("pageStatus", "Saved " + json.client.config.companyName + ".");
+    });
+
+    document.body.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.dataset.copy) {
+        try {
+          await navigator.clipboard.writeText(btn.dataset.copy);
+          setStatus("pageStatus", "Copied webhook link.");
+        } catch {
+          setStatus("pageStatus", btn.dataset.copy);
+        }
+        return;
+      }
+      const action = btn.dataset.action;
+      const id = btn.dataset.id;
+      if (!action || !id) return;
+      if (action === "edit") {
+        const client = state.clients.find((c) => c.id === id);
+        if (client) openForm(client);
+        return;
+      }
+      if (action === "set-demo") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/set-demo", { method: "POST", headers: authHeaders() });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not switch the demo.", true);
+          return;
+        }
+        await refreshClients();
+        setStatus("pageStatus", "Demo number now answers as " + json.companyName + ". Ask them to call " + (boot.demoNumberDisplay || "07427 135 413") + ".");
+        return;
+      }
+      if (action === "upgrade") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(id), {
+          method: "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify({ productTier: "ai_receptionist" }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not upgrade that client.", true);
+          return;
+        }
+        await refreshClients();
+        setStatus("pageStatus", json.client.config.companyName + " is now on Managed AI Receptionist.");
+        return;
+      }
+      if (action === "delete") {
+        if (!window.confirm("Delete this client? This cannot be undone.")) return;
+        const res = await fetch("/api/clients/" + encodeURIComponent(id), { method: "DELETE", headers: authHeaders() });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not delete that client.", true);
+          return;
+        }
+        await refreshClients();
+        setStatus("pageStatus", "Client deleted.");
+      }
+    });
+  </script>
 </body>
 </html>`;
 }

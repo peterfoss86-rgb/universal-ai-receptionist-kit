@@ -248,10 +248,31 @@ export interface BookingRecord {
   status: "confirmed" | "rescheduled" | "cancelled";
 }
 
+export type ProductTier = "text_back" | "ai_receptionist";
+
+export interface ClientProfile {
+  id: string;
+  /** Dedicated UK Twilio number in E.164, if this client has gone live on their own line */
+  twilioNumber?: string;
+  /** text_back = missed-call SMS kit; ai_receptionist = full live voice receptionist */
+  productTier: ProductTier;
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+  config: CompanyConfig;
+}
+
+export interface ClientRegistryState {
+  clients: ClientProfile[];
+  activeDemoClientId: string | null;
+}
+
 export interface CallRecord {
   callSid: string;
   callerPhone: string;
   callerName?: string;
+  clientId?: string;
+  companyName?: string;
   startedAt: string;
   endedAt?: string;
   durationSeconds: number;

@@ -1,0 +1,382 @@
+import path from "node:path";
+import { loadIndustryPack, parseCompanyConfig, resolveConfig } from "../config/loader.js";
+import type {
+  BusinessHoursWindow,
+  CompanyConfig,
+  ProductTier,
+  ResolvedConfig,
+  ServiceOffering,
+} from "../types/index.js";
+import { normaliseUkPhoneToE164 } from "./phone.js";
+import { defaultPreset, findPreset, type TradePreset } from "./presets.js";
+
+export interface SimpleServiceInput {
+  name?: unknown;
+  price?: unknown;
+  duration?: unknown;
+  durationMinutes?: unknown;
+  fixedPriceGbp?: unknown;
+  id?: unknown;
+}
+
+export interface SimpleClientInput {
+  companyName?: unknown;
+  industry?: unknown;
+  preset?: unknown;
+  ownerName?: unknown;
+  ownerPhone?: unknown;
+  ownerMobile?: unknown;
+  serviceArea?: unknown;
+  postcodes?: unknown;
+  openingHours?: unknown;
+  greeting?: unknown;
+  services?: unknown;
+  twilioNumber?: unknown;
+  productTier?: unknown;
+}
+
+export class ClientValidationError extends Error {
+  readonly status = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = "ClientValidationError";
+  }
+}
+
+function asTrimmed(value: unknown): string {
+  return typeof value === "string" ? value.trim() : value == null ? "" : String(value).trim();
+}
+
+function slugify(value: string): string {
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return slug || "service";
+}
+
+export function extractOutwardCodes(raw: unknown): string[] {
+  const text = Array.isArray(raw) ? raw.map((v) => String(v)).join(" ") : asTrimmed(raw);
+  if (!text) return [];
+  const matches = text.toUpperCase().match(/\b[A-Z]{1,2}\d[A-Z\d]?\b/g) ?? [];
+  return Array.from(new Set(matches));
+}
+
+function parseClock(raw: string): string | null {
+  const cleaned = raw.trim().toLowerCase().replace(/\./g, "");
+  const ampm = cleaned.match(/^(\d{1,2})(?::(\d{2}))?\s*(am|pm)$/);
+  if (ampm) {
+    let hour = Number(ampm[1]);
+    const minute = Number(ampm[2] ?? "0");
+    if (ampm[3] === "pm" && hour < 12) hour += 12;
+    if (ampm[3] === "am" && hour === 12) hour = 0;
+    if (hour > 23 || minute > 59) return null;
+    return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  }
+  const twentyFour = cleaned.match(/^(\d{1,2})(?::(\d{2}))?$/);
+  if (!twentyFour) return null;
+  const hour = Number(twentyFour[1]);
+  const minute = Number(twentyFour[2] ?? "0");
+  if (hour > 23 || minute > 59) return null;
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+const DAY_INDEX: Record<string, number> = {
+  sun: 0,
+  sunday: 0,
+  mon: 1,
+  monday: 1,
+  tue: 2,
+  tues: 2,
+  tuesday: 2,
+  wed: 3,
+  wednesday: 3,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  thursday: 4,
+  fri: 5,
+  friday: 5,
+  sat: 6,
+  saturday: 6,
+};
+
+function expandDayRange(start: number, end: number): number[] {
+  const days: number[] = [];
+  let cursor = start;
+  for (let i = 0; i < 7; i++) {
+    days.push(cursor);
+    if (cursor === end) break;
+    cursor = (cursor + 1) % 7;
+  }
+  return days;
+}
+
+export function parseOpeningHours(raw: unknown, fallback: BusinessHoursWindow): BusinessHoursWindow {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as { days?: unknown; start?: unknown; end?: unknown };
+    const days = Array.isArray(obj.days)
+      ? obj.days.map((d) => Number(d)).filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)
+      : fallback.days;
+    const start = parseClock(asTrimmed(obj.start)) ?? fallback.start;
+    const end = parseClock(asTrimmed(obj.end)) ?? fallback.end;
+    return { days: days.length > 0 ? days : fallback.days, start, end };
+  }
+
+  const text = asTrimmed(raw);
+  if (!text) return fallback;
+
+  const timeMatch = text.match(
+    /(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:-|–|to)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)/i
+  );
+  const start = timeMatch ? parseClock(timeMatch[1]) ?? fallback.start : fallback.start;
+  const end = timeMatch ? parseClock(timeMatch[2]) ?? fallback.end : fallback.end;
+
+  const lower = text.toLowerCase();
+  let days = fallback.days;
+  if (/\b(every\s*day|daily|7\s*days|mon(?:day)?\s*(?:-|–|to)\s*sun(?:day)?)\b/.test(lower)) {
+    days = [0, 1, 2, 3, 4, 5, 6];
+  } else {
+    const range = lower.match(
+      /\b(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?)\s*(?:-|–|to)\s*(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?)\b/
+    );
+    if (range) {
+      const startDay = DAY_INDEX[range[1]];
+      const endDay = DAY_INDEX[range[2]];
+      if (startDay !== undefined && endDay !== undefined) {
+        days = expandDayRange(startDay, endDay);
+      }
+    }
+  }
+
+  return { days, start, end };
+}
+
+function parsePrice(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, raw);
+  const text = asTrimmed(raw).replace(/[£,]/g, "");
+  if (!text) return undefined;
+  const num = Number(text);
+  return Number.isFinite(num) ? Math.max(0, num) : undefined;
+}
+
+function parseDuration(raw: unknown, fallback: number): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.round(raw);
+  const text = asTrimmed(raw);
+  const match = text.match(/(\d+)/);
+  if (match) {
+    const num = Number(match[1]);
+    if (num > 0) return num;
+  }
+  return fallback;
+}
+
+export function parseServices(raw: unknown, fallback: ServiceOffering[]): ServiceOffering[] {
+  if (!Array.isArray(raw) || raw.length === 0) return fallback.map((s) => ({ ...s }));
+
+  const usedIds = new Set<string>();
+  const services: ServiceOffering[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as SimpleServiceInput;
+    const name = asTrimmed(row.name);
+    if (!name) continue;
+    let id = asTrimmed(row.id) || slugify(name);
+    if (usedIds.has(id)) id = `${id}-${services.length + 1}`;
+    usedIds.add(id);
+    const price = parsePrice(row.price ?? row.fixedPriceGbp);
+    services.push({
+      id,
+      name,
+      durationMinutes: parseDuration(row.duration ?? row.durationMinutes, 60),
+      ...(price !== undefined ? { fixedPriceGbp: price } : {}),
+    });
+  }
+  return services.length > 0 ? services : fallback.map((s) => ({ ...s }));
+}
+
+function spokenWebsite(companyName: string): string {
+  return `${companyName.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()} dot co dot UK`;
+}
+
+function defaultSmsTemplates(): CompanyConfig["smsTemplates"] {
+  return {
+    bookingConfirmed:
+      "{{companyName}}: Confirmed for {{slot}} at {{address}} ({{service}}). Reply to this text if you need to reschedule.",
+    photoUploadInvite: "{{companyName}}: {{photoPrompt}} {{uploadUrl}}",
+    callbackPromised:
+      "{{companyName}}: Thanks {{callerName}}, we have your details and {{ownerName}} will call you back shortly.",
+    failoverMissedCall:
+      "Sorry we missed your call at {{companyName}}. Reply with your postcode and a brief note on what you need, and {{ownerName}} will get straight back to you.",
+    ownerJobCardHeader: "[{{urgency}}] {{service}} — {{companyName}}",
+  };
+}
+
+export function resolvePreset(input: SimpleClientInput): TradePreset {
+  return findPreset(input.preset) ?? findPreset(input.industry) ?? defaultPreset();
+}
+
+export function hydrateCompanyConfig(params: {
+  input: SimpleClientInput;
+  template: CompanyConfig;
+  existing?: CompanyConfig;
+  sharedTwilioNumber: string;
+}): CompanyConfig {
+  const { input, template, existing } = params;
+  const preset =
+    findPreset(input.preset) ??
+    findPreset(input.industry) ??
+    findPreset(existing?.industryPack) ??
+    defaultPreset();
+  const base = existing ?? template;
+
+  const companyName = asTrimmed(input.companyName) || existing?.companyName || "";
+  if (!companyName) {
+    throw new ClientValidationError("Please enter the business name.");
+  }
+
+  const ownerName = asTrimmed(input.ownerName) || existing?.ownerName || "the owner";
+  const ownerPhoneRaw = input.ownerPhone ?? input.ownerMobile ?? existing?.ownerMobile;
+  const ownerMobile = normaliseUkPhoneToE164(ownerPhoneRaw);
+  if (!ownerMobile) {
+    throw new ClientValidationError("Please enter a valid UK mobile number for the owner, such as 07700 900123.");
+  }
+
+  let twilioNumber = params.sharedTwilioNumber;
+  if (input.twilioNumber !== undefined) {
+    const rawTwilio = asTrimmed(input.twilioNumber);
+    if (!rawTwilio) {
+      twilioNumber = params.sharedTwilioNumber;
+    } else {
+      const normalised = normaliseUkPhoneToE164(rawTwilio);
+      if (!normalised) {
+        throw new ClientValidationError("Please enter a valid UK Twilio number, such as 07427 135413.");
+      }
+      twilioNumber = normalised;
+    }
+  } else if (existing?.twilioNumber) {
+    twilioNumber = existing.twilioNumber;
+  }
+
+  const postcodes = extractOutwardCodes(input.postcodes ?? input.serviceArea);
+  const existingCodes = existing?.postcodeRouting.coreOutwardCodes ?? [];
+  const coreOutwardCodes = postcodes.length > 0 ? postcodes : existingCodes;
+  const postcodeEnabled =
+    postcodes.length > 0 ||
+    (existing ? existing.postcodeRouting.enabled : preset.postcodeRequired && coreOutwardCodes.length > 0);
+
+  const greeting =
+    asTrimmed(input.greeting) ||
+    existing?.greetingTemplate ||
+    preset.greeting;
+
+  const hours = parseOpeningHours(
+    input.openingHours,
+    existing?.businessHours ?? preset.openingHours
+  );
+
+  const services = parseServices(input.services, existing?.services ?? preset.services);
+  const industryPack =
+    findPreset(input.industry)?.industryPack ||
+    findPreset(input.preset)?.industryPack ||
+    existing?.industryPack ||
+    preset.industryPack;
+
+  const areaLabel = asTrimmed(input.serviceArea) || coreOutwardCodes.join(", ") || "your area";
+
+  const hydrated: CompanyConfig = {
+    ...base,
+    companyName,
+    industryPack,
+    ownerName,
+    ownerMobile,
+    twilioNumber,
+    publicBaseUrl: template.publicBaseUrl,
+    websiteSpoken: existing?.websiteSpoken || spokenWebsite(companyName),
+    voice: {
+      ...template.voice,
+      ...(existing?.voice ?? {}),
+      pronunciationHints: Array.from(
+        new Set([companyName, ownerName, ...(existing?.voice.pronunciationHints ?? template.voice.pronunciationHints)])
+      ),
+    },
+    greetingTemplate: greeting,
+    timezone: "Europe/London",
+    businessHours: hours,
+    overflowRingSeconds: existing?.overflowRingSeconds ?? template.overflowRingSeconds ?? 15,
+    emergencyCalloutFeeGbp: existing?.emergencyCalloutFeeGbp ?? preset.emergencyCalloutFeeGbp,
+    emergencyCalloutDisclosure: existing?.emergencyCalloutDisclosure ?? preset.emergencyCalloutDisclosure,
+    currency: "GBP",
+    services,
+    postcodeRouting: {
+      enabled: Boolean(postcodeEnabled),
+      coreOutwardCodes,
+      extendedZones: existing?.postcodeRouting.extendedZones ?? [],
+      outOfAreaMessage:
+        existing?.postcodeRouting.outOfAreaMessage ||
+        `I'm sorry, we don't cover ${areaLabel} from that postcode at the moment. I can take your details in case we expand nearby.`,
+    },
+    calendar: existing?.calendar ?? {
+      provider: "mock",
+      calendarId: "primary",
+      travelBufferMinutes: 15,
+      maxJobsPerDay: 8,
+      defaultSlotMinutes: 30,
+    },
+    fsm: existing?.fsm ?? { provider: "none" },
+    smsTemplates: existing?.smsTemplates ?? template.smsTemplates ?? defaultSmsTemplates(),
+    smsRepeatGuardMinutes: existing?.smsRepeatGuardMinutes ?? template.smsRepeatGuardMinutes ?? 120,
+    retention: existing?.retention ?? template.retention,
+    spendCap: existing?.spendCap ?? template.spendCap,
+    vipNumbers: existing?.vipNumbers,
+    overrideAuthorisedNumbers: [ownerMobile],
+  };
+
+  try {
+    return parseCompanyConfig(hydrated);
+  } catch {
+    throw new ClientValidationError(
+      "Those details could not be saved. Please check the business name, owner mobile, opening hours, and services."
+    );
+  }
+}
+
+export function resolveClientConfig(
+  company: CompanyConfig,
+  packsDir: string,
+  publicBaseUrl: string
+): ResolvedConfig {
+  const pack = loadIndustryPack(company.industryPack, packsDir);
+  const resolved = resolveConfig(company, pack);
+  resolved.publicBaseUrl = publicBaseUrl.replace(/\/+$/, "");
+  return resolved;
+}
+
+export function defaultPacksDir(): string {
+  return path.resolve("config/packs");
+}
+
+export function parseProductTier(raw: unknown, fallback: ProductTier = "ai_receptionist"): ProductTier {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const value = String(raw).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (value === "text_back" || value === "missed_call_text_back" || value === "textback") {
+    return "text_back";
+  }
+  if (value === "ai_receptionist" || value === "receptionist" || value === "ai") {
+    return "ai_receptionist";
+  }
+  throw new ClientValidationError(
+    "Please choose Missed-Call Text-Back Kit or Managed AI Receptionist."
+  );
+}
+
+export function optionalDedicatedNumber(raw: unknown): string | undefined {
+  const text = asTrimmed(raw);
+  if (!text) return undefined;
+  const normalised = normaliseUkPhoneToE164(text);
+  if (!normalised) {
+    throw new ClientValidationError("Please enter a valid UK Twilio number, such as 07427 135413.");
+  }
+  return normalised;
+}

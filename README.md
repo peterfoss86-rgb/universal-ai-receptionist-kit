@@ -21,6 +21,7 @@ Sample company configs included:
 - **Call Modes & Warm Transfer (`src/routing/callModes.ts`):** Business-hours 15s overflow with press-1 call screening (blocks personal voicemail), Out-of-hours quiet routine booking, "On the Tools" SMS overrides (`ON`, `OFF`, `AI ON 1H`, `BUSY 2H`), VIP cold transfer, and warm transfer whisper brief.
 - **Calendar, FSM & Instant SMS (`src/integrations/`):** Google Calendar, Microsoft Outlook, ServiceM8 REST, Jobber GraphQL, Tradify honest email-to-enquiry + calendar sync, Universal Webhook, instant caller SMS + photo-upload link, owner job card, and 2-hour repeat-SMS guard.
 - **Automatic Turnkey Failover & UK GDPR Dashboard (`src/dashboard/`):** If ConversationRelay times out/errors or the monthly GBP spend cap is reached, Twilio falls back automatically to the missed-call SMS text-back. Includes `GET /dashboard`, `GET /api/sar/:phone`, `DELETE /api/sar/:phone`, and 90-day auto-purge (`POST /api/retention/purge`).
+- **Multi-client in-shop demo (`/dashboard` + `/api/clients`):** Add a shop in plain English with trade presets, choose Missed-Call Text-Back Kit or Managed AI Receptionist, switch the shared demo number to answer as that business, then assign a dedicated UK Twilio number when they sign up. Incoming calls route by `To`/`Called` number, then the active demo client, then the default `COMPANY_CONFIG_PATH` config. Text-back clients use the missed-call SMS flow; AI Receptionist clients use the live voice receptionist.
 
 ## Quick Start (Local & Automated Backtests)
 

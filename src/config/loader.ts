@@ -147,6 +147,21 @@ const CompanyConfigSchema = z.object({
   overrideAuthorisedNumbers: z.array(z.string()).optional(),
 });
 
+export function parseCompanyConfig(raw: unknown): CompanyConfig {
+  return CompanyConfigSchema.parse(raw);
+}
+
+export function toCompanyConfig(resolved: ResolvedConfig): CompanyConfig {
+  const {
+    pack: _pack,
+    mergedPronunciationHints: _hints,
+    mergedIntakeFields: _intake,
+    mergedSafetyRules: _rules,
+    ...company
+  } = resolved;
+  return company;
+}
+
 export function loadIndustryPack(packId: string, packsDir: string): IndustryPack {
   const packPath = path.join(packsDir, `${packId}.json`);
   if (!fs.existsSync(packPath)) {

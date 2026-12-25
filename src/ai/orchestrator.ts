@@ -690,14 +690,21 @@ export class ConversationOrchestrator {
     callerPhone: string;
     operatingMode: CallOperatingMode;
     nowMs?: number;
+    clientId?: string;
+    companyName?: string;
   }): CallSession {
     const nowMs = params.nowMs ?? Date.now();
-    const returningCaller = this.store.findRecentCallerHistory(params.callerPhone);
+    const returningCaller = this.store.findRecentCallerHistory(
+      params.callerPhone,
+      params.clientId
+    );
 
     const record: CallRecord = {
       callSid: params.callSid,
       callerPhone: params.callerPhone,
       callerName: returningCaller?.callerName,
+      clientId: params.clientId,
+      companyName: params.companyName ?? this.config.companyName,
       startedAt: new Date(nowMs).toISOString(),
       durationSeconds: 0,
       category: "Callback Needed",

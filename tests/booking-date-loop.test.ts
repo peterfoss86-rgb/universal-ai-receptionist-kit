@@ -189,7 +189,7 @@ describe("ClaudeConversationClient structured responses", () => {
     const timeoutClient = new ClaudeConversationClient({
       apiKey: "sk-secret-should-not-leak",
       timeoutMs: 20,
-      fetchImpl: (async (_url, init) => {
+      fetchImpl: (async (_url: RequestInfo | URL, init?: RequestInit) => {
         await new Promise((_, reject) => {
           init?.signal?.addEventListener("abort", () => {
             const err = new Error("aborted");

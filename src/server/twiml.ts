@@ -83,7 +83,7 @@ export function buildConversationRelayHints(config: ResolvedConfig): string {
 
 export function buildConversationRelayTwiml(
   config: ResolvedConfig,
-  opts: { wsUrl: string; returningCallerName?: string }
+  opts: { wsUrl: string; returningCallerName?: string; clientId?: string }
 ): string {
   const greeting = buildGreetingText(config, opts.returningCallerName);
   const hints = buildConversationRelayHints(config);
@@ -93,11 +93,20 @@ export function buildConversationRelayTwiml(
     config.voice.elevenLabsVoiceId?.trim() ||
     config.voice.voiceId;
 
+  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="true"`;
+  const relayBlock = opts.clientId
+    ? [
+        `${relayOpen}>`,
+        `      <Parameter name="clientId" value="${escapeXml(opts.clientId)}" />`,
+        "    </ConversationRelay>",
+      ]
+    : [`${relayOpen} />`];
+
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
     `  <Connect action="${escapeXml(failoverUrl)}">`,
-    `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="true" />`,
+    ...relayBlock,
     "  </Connect>",
     "</Response>",
   ].join("\n");
@@ -223,6 +232,7 @@ export function buildIncomingRouteTwiml(params: {
   isVip: boolean;
   wsUrl: string;
   returningCallerName?: string;
+  clientId?: string;
 }): string {
   if (params.mode === "failover_only") {
     return buildFailoverVoiceTwiml(params.config);
@@ -236,5 +246,6 @@ export function buildIncomingRouteTwiml(params: {
   return buildConversationRelayTwiml(params.config, {
     wsUrl: params.wsUrl,
     returningCallerName: params.returningCallerName,
+    clientId: params.clientId,
   });
 }

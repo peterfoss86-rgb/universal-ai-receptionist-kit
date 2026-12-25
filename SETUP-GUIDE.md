@@ -50,7 +50,7 @@ Start the server locally:
 npm start
 ```
 
-Open `http://localhost:3080/dashboard` to view your read-only call feed, Unbooked-Lead Recovery list, and monthly GBP spend meter.
+Open `http://localhost:3080/dashboard` to view live calls, add a new client in about a minute, switch the demo number, and follow the in-shop walkthrough.
 
 ---
 

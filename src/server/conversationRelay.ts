@@ -9,10 +9,21 @@ interface RelayInboundMessage {
   type: "setup" | "prompt" | "interrupt" | "dtmf" | "error";
   callSid?: string;
   from?: string;
+  to?: string;
+  called?: string;
+  customParameters?: Record<string, string>;
   voicePrompt?: string;
   utteranceUntilInterrupt?: string;
   digit?: string;
   description?: string;
+}
+
+export interface ConversationRelayRuntime {
+  config: ResolvedConfig;
+  orchestrator: ConversationOrchestrator;
+  transferService?: TwilioTransferService;
+  clientId?: string;
+  companyName?: string;
 }
 
 const INTERNAL_ONLY_FRAME_FIELDS = new Set(["latencyMs"]);
@@ -24,15 +35,28 @@ export function attachConversationRelayWs(params: {
   modeManager: CallModeManager;
   transferService?: TwilioTransferService;
   path?: string;
+  resolveRuntime?: (msg: {
+    callSid?: string;
+    to?: string;
+    called?: string;
+    customParameters?: Record<string, string>;
+  }) => ConversationRelayRuntime;
 }): WebSocketServer {
   const wss = new WebSocketServer({
     server: params.httpServer,
     path: params.path ?? "/conversation-relay",
   });
 
+  const fallbackRuntime = (): ConversationRelayRuntime => ({
+    config: params.config,
+    orchestrator: params.orchestrator,
+    transferService: params.transferService,
+  });
+
   wss.on("connection", (ws: WebSocket) => {
     let session: CallSession | null = null;
     let finalised = false;
+    let runtime: ConversationRelayRuntime = fallbackRuntime();
 
     // Twilio ConversationRelay rejects outbound frames containing unknown fields
     // (error 64107), so internal diagnostics such as latencyMs are stripped before
@@ -48,6 +72,17 @@ export function attachConversationRelayWs(params: {
       }
     };
 
+    const applyRuntime = (msg: RelayInboundMessage) => {
+      runtime = params.resolveRuntime
+        ? params.resolveRuntime({
+            callSid: msg.callSid,
+            to: msg.to,
+            called: msg.called,
+            customParameters: msg.customParameters,
+          })
+        : fallbackRuntime();
+    };
+
     ws.on("message", async (raw) => {
       let msg: RelayInboundMessage;
       try {
@@ -57,16 +92,19 @@ export function attachConversationRelayWs(params: {
       }
 
       if (msg.type === "setup") {
+        applyRuntime(msg);
         const callSid = msg.callSid ?? `CA_${Date.now()}`;
         const callerPhone = msg.from ?? "+447700900000";
-        const operatingMode = params.modeManager.resolveOperatingMode(params.config);
-        session = params.orchestrator.createSession({
+        const operatingMode = params.modeManager.resolveOperatingMode(runtime.config);
+        session = runtime.orchestrator.createSession({
           callSid,
           callerPhone,
           operatingMode,
+          clientId: runtime.clientId,
+          companyName: runtime.companyName ?? runtime.config.companyName,
         });
 
-        const returningGreeting = params.orchestrator.buildReturningGreeting(session);
+        const returningGreeting = runtime.orchestrator.buildReturningGreeting(session);
         if (returningGreeting) {
           safeSend({ type: "text", token: returningGreeting, last: true });
         }
@@ -94,7 +132,7 @@ export function attachConversationRelayWs(params: {
         if (digit === "0") {
           safeSend({
             type: "text",
-            token: `No problem, I'll flag this for ${params.config.ownerName} to call you back straight away.`,
+            token: `No problem, I'll flag this for ${runtime.config.ownerName} to call you back straight away.`,
             last: true,
           });
         }
@@ -105,7 +143,7 @@ export function attachConversationRelayWs(params: {
         if (session && !finalised) {
           finalised = true;
           session.record.unbookedReason = `ConversationRelay error: ${msg.description ?? "unknown"}`;
-          await params.orchestrator.finaliseCall(session);
+          await runtime.orchestrator.finaliseCall(session);
         }
         ws.close();
         return;
@@ -113,15 +151,18 @@ export function attachConversationRelayWs(params: {
 
       if (msg.type === "prompt" && msg.voicePrompt) {
         if (!session) {
-          const operatingMode = params.modeManager.resolveOperatingMode(params.config);
-          session = params.orchestrator.createSession({
+          applyRuntime(msg);
+          const operatingMode = params.modeManager.resolveOperatingMode(runtime.config);
+          session = runtime.orchestrator.createSession({
             callSid: `CA_${Date.now()}`,
             callerPhone: "+447700900000",
             operatingMode,
+            clientId: runtime.clientId,
+            companyName: runtime.companyName ?? runtime.config.companyName,
           });
         }
 
-        const outcome = await params.orchestrator.handleCallerTurn(session, msg.voicePrompt);
+        const outcome = await runtime.orchestrator.handleCallerTurn(session, msg.voicePrompt);
         if (typeof outcome.latencyMs === "number") {
           // Internal latency tracking only; never sent to Twilio.
           if (process.env.RELAY_LATENCY_LOG === "true") console.debug(`[conversation-relay] turn latency ${outcome.latencyMs}ms`);
@@ -133,13 +174,13 @@ export function attachConversationRelayWs(params: {
           last: true,
         });
 
-        if (outcome.triggerWarmTransfer && params.transferService) {
+        if (outcome.triggerWarmTransfer && runtime.transferService) {
           const summary =
             (typeof outcome.handoffData?.summary === "string" && outcome.handoffData.summary) ||
             session.record.extractedFields.issue ||
             session.record.serviceRequested ||
             "Urgent enquiry";
-          const transferRes = await params.transferService.initiateWarmTransfer({
+          const transferRes = await runtime.transferService.initiateWarmTransfer({
             callSid: session.callSid,
             callerPhone: session.callerPhone,
             callerName: session.record.callerName,
@@ -152,7 +193,7 @@ export function attachConversationRelayWs(params: {
           if (!transferRes.ok || transferRes.dryRun) {
             safeSend({
               type: "text",
-              token: `I couldn't reach ${params.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`,
+              token: `I couldn't reach ${runtime.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`,
               last: true,
             });
           }
@@ -161,7 +202,7 @@ export function attachConversationRelayWs(params: {
         if (outcome.endCall) {
           if (!finalised) {
             finalised = true;
-            await params.orchestrator.finaliseCall(session);
+            await runtime.orchestrator.finaliseCall(session);
           }
           safeSend({
             type: "end",
@@ -174,7 +215,7 @@ export function attachConversationRelayWs(params: {
     ws.on("close", async () => {
       if (session && !finalised) {
         finalised = true;
-        await params.orchestrator.finaliseCall(session);
+        await runtime.orchestrator.finaliseCall(session);
       }
     });
   });
