@@ -216,6 +216,16 @@ export function buildColdTransferTwiml(targetNumber: string): string {
   ].join("\n");
 }
 
+export function buildSpamBlockedTwiml(companyName: string): string {
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Say language="en-GB">Thanks for calling ${escapeXml(companyName)}. We are not able to take this call. Goodbye.</Say>`,
+    "  <Hangup/>",
+    "</Response>",
+  ].join("\n");
+}
+
 export function buildFailoverVoiceTwiml(config: ResolvedConfig): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',

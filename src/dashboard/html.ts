@@ -1,5 +1,7 @@
 import type { CallRecord, ClientProfile, ResolvedConfig, SpendStatus } from "../types/index.js";
 import { TRADE_PRESETS } from "../clients/presets.js";
+import type { ClientRoiReport } from "./roi.js";
+import { isSpamCall } from "../triage/spamGuard.js";
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -40,6 +42,8 @@ export function renderDashboardHtml(params: {
   activeDemoClientId?: string | null;
   webhooks?: { voiceIncoming: string; voiceStatus: string; smsIncoming: string };
   demoNumberDisplay?: string;
+  roiReports?: ClientRoiReport[];
+  ownerAlertsDryRun?: boolean;
 }): string {
   const { config, calls, unbookedLeads, spend } = params;
   const clients = params.clients ?? [];
@@ -50,43 +54,88 @@ export function renderDashboardHtml(params: {
     smsIncoming: `${config.publicBaseUrl}/twilio/sms/incoming`,
   };
   const demoNumberDisplay = params.demoNumberDisplay ?? "07427 135 413";
+  const roiReports = params.roiReports ?? [];
+  const ownerAlertsDryRun = params.ownerAlertsDryRun ?? true;
   const pct = Math.min(100, Math.round(spend.ratio * 100));
   const activeDemo = clients.find((c) => c.id === activeDemoClientId);
 
-  const bookedCount = calls.filter((c) => c.booked).length;
+  const bookedCount = calls.filter((c) => c.booked && !isSpamCall(c)).length;
   const avgServiceValueGbp = computeAverageServiceValueGbp(config);
   const estimatedRecoveredRevenueGbp = bookedCount * avgServiceValueGbp;
-  const spamBlockedCount = calls.filter((c) => c.category === "Spam").length;
+  const spamBlockedCount = calls.filter((c) => isSpamCall(c)).length;
   const angryDeescalatedCount = calls.filter(
     (c) => c.angerLevel === "angry" || c.angerLevel === "frustrated" || c.deescalationTriggered
   ).length;
 
   const callRows =
     calls.length === 0
-      ? '<tr><td colspan="8" style="text-align:center;color:#666;">No calls logged yet.</td></tr>'
+      ? '<tr><td colspan="9" style="text-align:center;color:#666;">No calls logged yet.</td></tr>'
       : calls
           .map((c) => {
-            const angerBadge =
-              c.angerLevel === "angry"
+            const spamCall = isSpamCall(c);
+            const angerBadge = spamCall
+              ? ""
+              : c.angerLevel === "angry"
                 ? ' <span class="badge badge-angry">Angry — De-escalated</span>'
                 : c.angerLevel === "frustrated" || c.deescalationTriggered
                   ? ' <span class="badge badge-warn">Frustrated — De-escalated</span>'
                   : "";
+            const priorityBadge =
+              !spamCall &&
+              (c.priorityEscalation || c.callerSentiment === "urgent" || c.callerSentiment === "frustrated")
+                ? ' <span class="badge badge-priority">Priority / Frustrated</span>'
+                : "";
             const photoCount = c.uploadedPhotos?.length ?? 0;
             const photoBadge =
               photoCount > 0
                 ? `<span class="badge badge-photo">📷 ${photoCount} photo${photoCount === 1 ? "" : "s"}</span>`
                 : "—";
+            const summary = spamCall
+              ? '<span class="muted">Spam blocked — owner not alerted</span>'
+              : c.ownerSummarySms
+                ? `<div class="summary-box"><div>${esc(c.ownerSummarySms)}</div>
+                  <div class="btn-row">
+                    <button type="button" class="btn btn-copy" data-copy="${esc(c.ownerSummarySms)}">Copy Summary</button>
+                    <span class="badge ${c.ownerAlertDryRun === false ? "badge-live" : "badge-warn"}">${c.ownerAlertDryRun === false ? "Live alert" : "Dry-run alert"}</span>
+                  </div></div>`
+                : "—";
+            const blockBtn = spamCall
+              ? ""
+              : `<button type="button" class="btn btn-danger" data-action="block-spam" data-call-sid="${esc(c.callSid)}" data-client-id="${esc(c.clientId ?? "")}" data-phone="${esc(c.callerPhone)}">Block Spam Number</button>`;
             return `<tr>
-        <td><strong>${esc(c.category)}</strong>${angerBadge}</td>
+        <td><strong>${esc(c.category)}</strong>${angerBadge}${priorityBadge}</td>
         <td>${esc(c.companyName ?? "—")}</td>
-        <td>${esc(c.callerName ?? "Unknown")}<br><small>${esc(c.callerPhone)}</small></td>
+        <td>${esc(c.callerName ?? "Unknown")}<br><small>${esc(c.callerPhone)}</small>${blockBtn ? `<div class="btn-row">${blockBtn}</div>` : ""}</td>
         <td>${esc(c.postcode ?? "—")}</td>
         <td>${esc(c.serviceRequested ?? "—")}</td>
-        <td>${c.booked ? "Booked (" + esc(c.bookingId) + ")" : esc(c.unbookedReason ?? "Follow-up")}</td>
+        <td>${spamCall ? esc(c.unbookedReason ?? "Spam blocked") : c.booked ? "Booked (" + esc(c.bookingId) + ")" : esc(c.unbookedReason ?? "Follow-up")}</td>
+        <td>${summary}</td>
         <td>${photoBadge}</td>
         <td>£${c.estimatedCostGbp.toFixed(2)}</td>
       </tr>`;
+          })
+          .join("");
+
+  const roiCards =
+    roiReports.length === 0
+      ? "<p>No clients yet. Add a shop to see monthly jobs saved.</p>"
+      : roiReports
+          .map((roi) => {
+            const roiLabel =
+              roi.netRoiGbp >= 0
+                ? `£${roi.netRoiGbp} ahead of the monthly fee`
+                : `£${Math.abs(roi.netRoiGbp)} still to recover this month`;
+            return `<article class="roi-card">
+        <h3>${esc(roi.companyName)}</h3>
+        <p class="muted">Monthly ROI &amp; Jobs Saved · ${esc(roi.monthKey)}</p>
+        <div class="roi-grid">
+          <div><strong>${roi.genuineCallsAnswered}</strong><span>Genuine calls answered</span></div>
+          <div><strong>${roi.spamBlocked}</strong><span>Spam blocked</span></div>
+          <div><strong>${roi.bookingsCaptured}</strong><span>Bookings captured</span></div>
+          <div><strong>£${roi.estimatedJobValueSavedGbp}</strong><span>Est. job value saved (£${roi.averageJobValueGbp} avg)</span></div>
+        </div>
+        <p>Monthly fee £${roi.monthlyFeeGbp} · Net ROI <strong>£${roi.netRoiGbp}</strong> · ${esc(roiLabel)}</p>
+      </article>`;
           })
           .join("");
 
@@ -175,13 +224,22 @@ export function renderDashboardHtml(params: {
     .kpi-value { font-size: 26px; font-weight: 700; margin-top: 6px; color: #1a202c; }
     .kpi-sub { font-size: 12px; color: #718096; margin-top: 4px; }
     h1, h2, h3 { margin-top: 0; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 720px; }
     th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #e2e8f0; }
     .badge { display: inline-block; padding: 3px 8px; border-radius: 6px; background: #edf2f7; font-size: 12px; }
     .badge-angry { background: #fed7d7; color: #9b2c2c; font-weight: 600; }
     .badge-warn { background: #feebc8; color: #9c4221; font-weight: 600; }
     .badge-photo { background: #ebf8ff; color: #2b6cb0; font-weight: 600; }
     .badge-live { background: #c6f6d5; color: #22543d; font-weight: 700; }
+    .badge-priority { background: #c53030; color: #fff; font-weight: 700; }
+    .roi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin: 10px 0; }
+    .roi-grid div { background: #f7fafc; border-radius: 8px; padding: 10px; }
+    .roi-grid strong { display: block; font-size: 22px; }
+    .roi-grid span { font-size: 12px; color: #4a5568; }
+    .roi-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; }
+    .summary-box { font-size: 13px; }
+    .blocked-list { margin: 8px 0 0; padding-left: 18px; }
     .bar { height: 10px; background: #e2e8f0; border-radius: 5px; overflow: hidden; margin-top: 6px; }
     .bar-fill { height: 100%; background: ${spend.capReached ? "#e53e3e" : spend.warningTriggered ? "#dd6b20" : "#3182ce"}; width: ${pct}%; }
     .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
@@ -250,6 +308,12 @@ export function renderDashboardHtml(params: {
     </div>
 
     <div class="card">
+      <h2>Monthly ROI &amp; Jobs Saved</h2>
+      <p class="muted">A simple monthly report you can text the owner: genuine calls, spam stopped, bookings captured, and estimated job value versus the monthly fee.</p>
+      <div class="client-grid">${roiCards}</div>
+    </div>
+
+    <div class="card">
       <h2>Monthly Spend-Cap Guard (GBP)</h2>
       <p>£${spend.totalGbp.toFixed(2)} of £${spend.monthlyLimitGbp.toFixed(2)} (${pct}%) ${spend.capReached ? "— <strong>CAP REACHED (Failover Mode Active)</strong>" : spend.warningTriggered ? "— <strong>80% Warning Triggered</strong>" : ""}</p>
       <div class="bar"><div class="bar-fill"></div></div>
@@ -262,10 +326,12 @@ export function renderDashboardHtml(params: {
 
     <div class="card">
       <h2>Recent Calls (${calls.length})</h2>
+      <div class="table-wrap">
       <table>
-        <thead><tr><th>Category</th><th>Business</th><th>Caller</th><th>Postcode</th><th>Service</th><th>Status</th><th>Photos</th><th>Est. Cost</th></tr></thead>
+        <thead><tr><th>Category</th><th>Business</th><th>Caller</th><th>Postcode</th><th>Service</th><th>Status</th><th>Owner summary</th><th>Photos</th><th>Est. Cost</th></tr></thead>
         <tbody>${callRows}</tbody>
       </table>
+      </div>
     </div>
   </section>
 
@@ -322,7 +388,19 @@ export function renderDashboardHtml(params: {
             <label for="twilioNumber">Own UK Twilio number (optional)</label>
             <input id="twilioNumber" name="twilioNumber" type="text" placeholder="Leave blank to use the demo number" />
           </div>
+          <div>
+            <label for="monthlyFeeGbp">Monthly fee (£)</label>
+            <input id="monthlyFeeGbp" name="monthlyFeeGbp" type="text" placeholder="149" />
+          </div>
+          <div>
+            <label for="averageJobValueGbp">Average job value (£)</label>
+            <input id="averageJobValueGbp" name="averageJobValueGbp" type="text" placeholder="Uses service prices, or 180" />
+          </div>
         </div>
+        <label><input type="checkbox" id="spamGuardEnabled" checked /> Block spam and robocalls for this client</label>
+        <label for="spamBlocklistText">Blocked spam numbers</label>
+        <textarea id="spamBlocklistText" name="spamBlocklistText" rows="3" placeholder="One UK number per line, e.g. 07700 900999"></textarea>
+        <ul id="blockedNumbersList" class="blocked-list"></ul>
         <label for="greeting">Greeting (optional)</label>
         <textarea id="greeting" name="greeting" rows="2" placeholder="Leave blank to use the preset greeting"></textarea>
         <label>Services, prices and appointment length</label>
@@ -361,6 +439,29 @@ export function renderDashboardHtml(params: {
         </div>
       </div>
     </div>
+    <div class="card">
+      <h2>Under-10-Minute Verbal Shop Script</h2>
+      <p class="muted">Read this out loud. Keep it short, plain, and on the clock.</p>
+      <div class="steps">
+        <div class="step">
+          <h3>Minute 0–1 (The Hook)</h3>
+          <p>“How many calls do you miss when you’re on a job or with a customer?”</p>
+        </div>
+        <div class="step">
+          <h3>Minute 1–4 (60-Second Setup + Live Call)</h3>
+          <p>Fill in their business with <strong>+ Add New Client</strong>. Click <strong>Test Live on Demo Number</strong>. Hand them <strong>${esc(demoNumberDisplay)}</strong> to call from their own phone, then ask them to try changing a booking time mid-call.</p>
+        </div>
+        <div class="step">
+          <h3>Minute 4–7 (Two-Tier Close)</h3>
+          <p><strong>Entry:</strong> £79 / £300 Missed-Call Text-Back Kit.</p>
+          <p><strong>Full product:</strong> Managed AI Receptionist at £99–£199/mo + £249–£299 setup, or £0 setup on a 3-month commitment. If they already bought the £300 Turnkey kit, credit that amount when they upgrade.</p>
+        </div>
+        <div class="step">
+          <h3>Minute 7–10 (Same-Day Go Live)</h3>
+          <p>Assign a fresh UK Twilio number from Peter’s approved account, paste it into the client card, copy the 3 webhooks, then run one test call.</p>
+        </div>
+      </div>
+    </div>
   </section>
 
   <script id="dashboard-boot" type="application/json">${boot}</script>
@@ -390,6 +491,13 @@ export function renderDashboardHtml(params: {
     function showTab(name) {
       document.querySelectorAll(".tab-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.tab === name));
       document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.toggle("active", panel.id === "tab-" + name));
+      setStatus("pageStatus", "");
+    }
+
+    const savedStatus = sessionStorage.getItem("dashboardStatus");
+    if (savedStatus) {
+      setStatus("pageStatus", savedStatus);
+      sessionStorage.removeItem("dashboardStatus");
     }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -515,6 +623,15 @@ export function renderDashboardHtml(params: {
       document.getElementById("openingHours").value = client ? hoursToText(client.config.businessHours) : "";
       document.getElementById("twilioNumber").value = client && client.twilioNumber ? client.twilioNumber : "";
       document.getElementById("greeting").value = client ? client.config.greetingTemplate : "";
+      document.getElementById("monthlyFeeGbp").value = client && client.monthlyFeeGbp != null ? String(client.monthlyFeeGbp) : "149";
+      document.getElementById("averageJobValueGbp").value = client && client.averageJobValueGbp != null ? String(client.averageJobValueGbp) : "";
+      document.getElementById("spamGuardEnabled").checked = !client || client.spamGuardEnabled !== false;
+      const blocked = client && Array.isArray(client.spamBlocklist) ? client.spamBlocklist : [];
+      document.getElementById("spamBlocklistText").value = blocked.join("\\n");
+      const blockedList = document.getElementById("blockedNumbersList");
+      blockedList.innerHTML = blocked.length
+        ? blocked.map((n) => "<li>" + escapeHtml(n) + ' <button type="button" class="btn" data-action="unblock-spam" data-id="' + escapeHtml(client.id) + '" data-phone="' + escapeHtml(n) + '">Unblock</button></li>').join("")
+        : "<li class=\\"muted\\">No blocked numbers yet.</li>";
       document.getElementById("presetId").value = "";
       document.querySelectorAll("#presetRow .preset-btn").forEach((btn) => btn.classList.remove("active"));
       fillServices(client ? client.config.services : []);
@@ -569,6 +686,10 @@ export function renderDashboardHtml(params: {
         industry: document.getElementById("presetId").value || undefined,
         services: readServices(),
         productTier: document.getElementById("productTier").value,
+        monthlyFeeGbp: document.getElementById("monthlyFeeGbp").value,
+        averageJobValueGbp: document.getElementById("averageJobValueGbp").value,
+        spamGuardEnabled: document.getElementById("spamGuardEnabled").checked,
+        spamBlocklist: document.getElementById("spamBlocklistText").value,
       };
       setStatus("formStatus", "Saving...");
       const res = await fetch(id ? "/api/clients/" + encodeURIComponent(id) : "/api/clients", {
@@ -592,13 +713,51 @@ export function renderDashboardHtml(params: {
       if (btn.dataset.copy) {
         try {
           await navigator.clipboard.writeText(btn.dataset.copy);
-          setStatus("pageStatus", "Copied webhook link.");
+          setStatus("pageStatus", btn.textContent && btn.textContent.indexOf("Summary") >= 0 ? "Copied owner summary." : "Copied webhook link.");
         } catch {
           setStatus("pageStatus", btn.dataset.copy);
         }
         return;
       }
       const action = btn.dataset.action;
+      if (action === "block-spam") {
+        const callSid = btn.dataset.callSid;
+        const clientId = btn.dataset.clientId;
+        const phone = btn.dataset.phone;
+        const url = callSid
+          ? "/api/calls/" + encodeURIComponent(callSid) + "/block-spam"
+          : "/api/clients/" + encodeURIComponent(clientId || "") + "/block-spam";
+        const res = await fetch(url, {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ phone: phone }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not block that number.", true);
+          return;
+        }
+        sessionStorage.setItem("dashboardStatus", "Blocked " + (phone || "that number") + " as spam.");
+        window.location.reload();
+        return;
+      }
+      if (action === "unblock-spam") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(btn.dataset.id || "") + "/unblock-spam", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ phone: btn.dataset.phone }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not unblock that number.", true);
+          return;
+        }
+        await refreshClients();
+        const client = state.clients.find((c) => c.id === btn.dataset.id);
+        if (client) openForm(client);
+        setStatus("pageStatus", "Unblocked " + btn.dataset.phone + ".");
+        return;
+      }
       const id = btn.dataset.id;
       if (!action || !id) return;
       if (action === "edit") {

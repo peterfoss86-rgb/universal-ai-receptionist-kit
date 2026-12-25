@@ -18,6 +18,8 @@ export interface ClaudeTurnResult {
   };
   sentiment: "positive" | "neutral" | "frustrated" | "angry";
   angerLevel: AngerLevel;
+  callerSentiment?: "calm" | "urgent" | "frustrated";
+  priorityEscalation?: boolean;
   intent:
     | "book"
     | "reschedule"
@@ -87,6 +89,17 @@ const RESPOND_TO_CALLER_TOOL_DEF = {
       },
       sentiment: { type: "string", enum: ["positive", "neutral", "frustrated", "angry"] },
       angerLevel: { type: "string", enum: ["calm", "frustrated", "angry"] },
+      callerSentiment: {
+        type: "string",
+        enum: ["calm", "urgent", "frustrated"],
+        description:
+          "Owner-facing mood: calm for a normal booking, urgent for gas leak / flooding / no heating with baby or elderly, frustrated for complaints or angry callers.",
+      },
+      priorityEscalation: {
+        type: "boolean",
+        description:
+          "True when the caller is frustrated/angry or the job is urgent (gas leak, flooding, no heating with baby/elderly, complaint, speak to the manager).",
+      },
       intent: {
         type: "string",
         enum: [
@@ -283,6 +296,14 @@ function claudeTurnFromParsed(parsed: Record<string, unknown>): ClaudeTurnResult
     extractedFields,
     sentiment: normaliseSentiment(parsed.sentiment, angerLevel),
     angerLevel,
+    callerSentiment:
+      parsed.callerSentiment === "urgent" ||
+      parsed.callerSentiment === "frustrated" ||
+      parsed.callerSentiment === "calm"
+        ? parsed.callerSentiment
+        : undefined,
+    priorityEscalation:
+      typeof parsed.priorityEscalation === "boolean" ? parsed.priorityEscalation : undefined,
     intent: normaliseIntent(parsed.intent),
     triggerWarmTransfer: Boolean(parsed.triggerWarmTransfer),
     readyToBook: Boolean(parsed.readyToBook),
@@ -404,6 +425,7 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     "",
     "ANGRY / FRUSTRATED CALLER DE-ESCALATION PROTOCOL:",
     "- Monitor tone on every turn and set angerLevel to 'calm', 'frustrated', or 'angry'.",
+    "- Also set callerSentiment to 'calm', 'urgent', or 'frustrated', and priorityEscalation true for complaints, furious/ridiculous callers, 'speak to the manager', gas leak, flooding, or no heating with a baby/elderly person.",
     "- If the caller sounds angry, upset, or frustrated (e.g. waiting too long, no heating with children/elderly, frustrated with repeating themselves):",
     "  1. Immediately respond with calm, sincere empathy (e.g. 'I'm really sorry you're dealing with that — let's get this sorted for you right away.').",
     "  2. Never argue, sound defensive, or repeat robotic questions.",
@@ -466,6 +488,8 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     '  "extractedFields": { "callerName"?: string, "postcode"?: string, "address"?: string, "service"?: string, "issue"?: string, "preferredDate"?: "YYYY-MM-DD", "preferredTime"?: string },',
     '  "sentiment": "positive" | "neutral" | "frustrated" | "angry",',
     '  "angerLevel": "calm" | "frustrated" | "angry",',
+    '  "callerSentiment": "calm" | "urgent" | "frustrated",',
+    '  "priorityEscalation": boolean,',
     '  "intent": "book" | "reschedule" | "price_enquiry" | "urgent_transfer" | "callback" | "general" | "goodbye",',
     '  "triggerWarmTransfer": boolean,',
     '  "readyToBook": boolean,',

@@ -50,7 +50,7 @@ Start the server locally:
 npm start
 ```
 
-Open `http://localhost:3080/dashboard` to view live calls, add a new client in about a minute, switch the demo number, and follow the in-shop walkthrough.
+Open `http://localhost:3080/dashboard` to view live calls, add a new client in about a minute, switch the demo number, block spam numbers, copy the owner call summary, check the monthly ROI card, and follow the under-10-minute in-shop walkthrough.
 
 ---
 
