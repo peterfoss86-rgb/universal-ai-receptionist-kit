@@ -647,7 +647,7 @@ export function renderDashboardHtml(params: {
           <a class="btn" id="connectGoogleBtn" href="#">Connect Google Calendar</a>
           <a class="btn" id="connectOutlookBtn" href="#">Connect Outlook</a>
         </div>
-        <p class="muted" id="calendarHelp">If the connect buttons say the server is not set up, the built-in diary is used until Google or Microsoft app keys are added.</p>
+        <p class="muted" id="calendarHelp">If the connect buttons say the server is not set up, the built-in diary is used until Google or Microsoft app keys are added. If Google says this app is not verified, tap Advanced, then continue. That warning is normal until Google finishes reviewing the calendar app.</p>
         <label>Services, prices and appointment length</label>
         <div id="servicesBox"></div>
         <button type="button" class="btn" id="addServiceBtn">+ Add another service</button>

@@ -118,7 +118,7 @@ On first boot, if Redis is empty and the JSON file still has data, the kit copie
 
 ## Step 5: UK GDPR, PECR & Compliance Checklist
 
-- **Upfront Disclosure:** The default greeting states it is an AI receptionist and that the call is recorded within the first 6 seconds. Keep this disclosure intact.
+- **Upfront Disclosure:** New clients from the industry presets open with the company name and do not announce AI or recording. If recording is switched on, the consent line is added automatically. If a caller asks, the receptionist answers honestly that it is a virtual assistant.
 - **No Card Numbers Over Voice:** Built-in PCI guard refuses payment card numbers on every call.
 - **Retention & SARs:** Call audio & transcripts auto-purge after **90 days** via `POST /api/retention/purge` (schedule daily via cron). Use `GET /api/sar/+44...` and `DELETE /api/sar/+44...` to fulfil Subject Access Requests or erasure requests.
 - **ICO Registration:** As the business owner, you are the Data Controller—ensure your company holds a UK ICO data protection registration if required.

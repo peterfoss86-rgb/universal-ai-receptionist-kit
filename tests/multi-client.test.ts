@@ -89,7 +89,9 @@ describe("Multi-client wizard, demo switcher, and call routing", () => {
     expect(hydrated.ownerName).toBe("the owner");
     expect(hydrated.businessHours.start).toBe("08:00");
     expect(hydrated.services.some((s) => s.name === "Annual Boiler Service")).toBe(true);
-    expect(hydrated.greetingTemplate.toLowerCase()).toContain("ai receptionist");
+    expect(hydrated.greetingTemplate).toContain("{{companyName}}");
+    expect(hydrated.greetingTemplate.toLowerCase()).not.toContain("ai receptionist");
+    expect(hydrated.greetingTemplate.toLowerCase()).not.toContain("recorded");
     expect(hydrated.currency).toBe("GBP");
     expect(hydrated.voice.language).toBe("en-GB");
     expect(hydrated.smsTemplates.bookingConfirmed).toContain("{{companyName}}");

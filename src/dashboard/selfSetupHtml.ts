@@ -121,7 +121,7 @@ export function renderSelfSetupHtml(params: {
     <section class="step" data-step="6">
       <h2>Check and send</h2>
       <div id="reviewBox" class="muted"></div>
-      <p class="muted">You can connect a calendar now, or leave the built-in diary in place.</p>
+      <p class="muted">You can connect a calendar now, or leave the built-in diary in place. If Google says this app is not verified, tap Advanced, then continue.</p>
       <div class="row">
         <a class="btn" id="connectGoogle" href="#">Connect Google Calendar</a>
         <a class="btn" id="connectOutlook" href="#">Connect Outlook</a>
