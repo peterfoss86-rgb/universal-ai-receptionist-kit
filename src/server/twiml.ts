@@ -1,5 +1,5 @@
 import { renderTemplate } from "../config/loader.js";
-import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled } from "../clients/extras.js";
+import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber } from "../clients/extras.js";
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
 
 function escapeXml(str: string): string {
@@ -21,16 +21,34 @@ export function buildGreetingText(config: ResolvedConfig, returningCallerName?: 
     ownerName: config.ownerName,
   });
   if (returningCallerName) {
-    return `Hi ${returningCallerName}, you're through to ${config.companyName}'s AI receptionist, and this call is recorded. How can I help today?`;
+    const returning = `Hi ${returningCallerName}, you're through to ${config.companyName}'s AI receptionist, and this call is recorded. How can I help today?`;
+    return applyRecordingNotice(config, returning);
   }
+  return applyRecordingNotice(config, baseGreeting);
+}
+
+/**
+ * Recording notice / consent handling.
+ * - Recording ON: the caller always hears that the call is recorded, plus a line
+ *   telling them they can opt out.
+ * - Recording OFF: the greeting is left exactly as configured.
+ */
+export function applyRecordingNotice(config: ResolvedConfig, greeting: string): string {
   if (recordingEnabled(config)) {
     const consent = clientExtras(config).recordingConsentLine?.trim() || DEFAULT_RECORDING_CONSENT;
-    if (!baseGreeting.toLowerCase().includes("record")) {
-      return `${baseGreeting} ${consent}`;
+    let text = greeting;
+    if (!/record/i.test(text)) {
+      text = `${text} This call is recorded.`;
     }
+    if (!text.includes(consent) && !/rather not be recorded/i.test(text)) {
+      text = `${text} ${consent}`;
+    }
+    return text;
   }
-  return baseGreeting;
+  // Recording is off, so keep the greeting exactly as configured (existing behaviour).
+  return greeting;
 }
+
 
 /**
  * Speech-recognition hints for UK HVAC calls and postcodes. Fast-spoken UK
@@ -95,11 +113,12 @@ export function buildConversationRelayTwiml(
     returningCallerName?: string;
     clientId?: string;
     afterHours?: boolean;
+    holiday?: boolean;
   }
 ): string {
   const extras = clientExtras(config);
-  const greeting = opts.afterHours
-    ? extras.afterHoursMessage?.trim() || DEFAULT_AFTER_HOURS_MESSAGE
+  const greeting = opts.afterHours || opts.holiday
+    ? applyRecordingNotice(config, extras.afterHoursMessage?.trim() || DEFAULT_AFTER_HOURS_MESSAGE)
     : buildGreetingText(config, opts.returningCallerName);
   const hints = buildConversationRelayHints(config);
   const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
@@ -159,7 +178,7 @@ export function buildOverflowScreenTwiml(config: ResolvedConfig): string {
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
     `  <Dial timeout="${config.overflowRingSeconds}" action="${escapeXml(overflowActionUrl)}">`,
-    `    <Number url="${escapeXml(screenUrl)}">${escapeXml(config.ownerMobile)}</Number>`,
+    `    <Number url="${escapeXml(screenUrl)}">${escapeXml(transferTargetNumber(config) ?? config.ownerMobile)}</Number>`,
     "  </Dial>",
     "</Response>",
   ].join("\n");
@@ -278,23 +297,27 @@ export function buildIncomingRouteTwiml(params: {
   wsUrl: string;
   returningCallerName?: string;
   clientId?: string;
+  holiday?: boolean;
 }): string {
   if (params.mode === "failover_only") {
     return buildFailoverVoiceTwiml(params.config);
   }
-  if (params.isVip) {
-    return buildColdTransferTwiml(params.config.ownerMobile);
+  const vipTarget = params.isVip ? transferTargetNumber(params.config) : undefined;
+  if (params.isVip && vipTarget) {
+    return buildColdTransferTwiml(vipTarget);
   }
   if (params.mode === "overflow") {
     return buildOverflowScreenTwiml(params.config);
   }
   const extras = clientExtras(params.config);
   const afterHours =
-    extras.afterHoursModeEnabled === true && params.mode === "out_of_hours";
+    (extras.afterHoursModeEnabled === true && params.mode === "out_of_hours") ||
+    (params.holiday === true && extras.afterHoursModeEnabled !== false);
   return buildConversationRelayTwiml(params.config, {
     wsUrl: params.wsUrl,
     returningCallerName: params.returningCallerName,
     clientId: params.clientId,
     afterHours,
+    holiday: params.holiday,
   });
 }

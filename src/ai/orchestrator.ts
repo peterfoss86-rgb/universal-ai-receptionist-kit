@@ -24,7 +24,7 @@ import type {
   ServiceOffering,
   SupportedLanguageCode,
 } from "../types/index.js";
-import { clientExtras } from "../clients/extras.js";
+import { clientExtras, callerDeclinedRecording, recordingEnabled } from "../clients/extras.js";
 import { answerFromFaq } from "./faq.js";
 import { detectCallerLanguage } from "./language.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
@@ -663,6 +663,7 @@ export class ConversationOrchestrator {
   private readonly sms: SmsService;
   private readonly store: ReceptionistStore;
   private readonly claudeClient?: ClaudeConversationClient;
+  private readonly onRecordingDeclined?: (callSid: string) => Promise<void>;
 
   constructor(deps: {
     config: ResolvedConfig;
@@ -671,6 +672,7 @@ export class ConversationOrchestrator {
     sms: SmsService;
     store: ReceptionistStore;
     claudeClient?: ClaudeConversationClient;
+    onRecordingDeclined?: (callSid: string) => Promise<void>;
   }) {
     this.config = deps.config;
     this.calendar = deps.calendar;
@@ -678,6 +680,7 @@ export class ConversationOrchestrator {
     this.sms = deps.sms;
     this.store = deps.store;
     this.claudeClient = deps.claudeClient ?? createDefaultClaudeClient();
+    this.onRecordingDeclined = deps.onRecordingDeclined;
   }
 
   createSession(params: {
@@ -1229,6 +1232,32 @@ export class ConversationOrchestrator {
       interrupted: session.lastInterrupted || undefined,
     });
     session.lastInterrupted = false;
+
+    // Recording consent: if the caller objects, stop and discard the recording.
+    if (
+      recordingEnabled(this.config) &&
+      !session.record.recordingDeclined &&
+      callerDeclinedRecording(utterance)
+    ) {
+      session.record.recordingDeclined = true;
+      session.record.recordingUrl = undefined;
+      session.record.recordingSid = undefined;
+      this.store.upsertCall(session.record);
+      if (this.onRecordingDeclined) {
+        await this.onRecordingDeclined(session.callSid).catch(() => undefined);
+      }
+      const spokenText =
+        "No problem, I've stopped the recording and this call won't be kept as a recording. How can I help?";
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
 
     const priorContext = session.record.transcript
       .filter((t) => t.speaker === "caller")

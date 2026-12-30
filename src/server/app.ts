@@ -41,8 +41,9 @@ import {
   oauthSetupMessage,
 } from "../integrations/oauth.js";
 import { callLogToCsv, callMatchesSearch } from "../dashboard/csvExport.js";
-import { clientExtras, missedCallTextBackEnabled } from "../clients/extras.js";
+import { clientExtras, missedCallTextBackEnabled, isHolidayDate } from "../clients/extras.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
+import { stopAndDeleteCallRecordings } from "../integrations/recordingConsent.js";
 import type {
   ClientProfile,
   CompanyConfig,
@@ -390,6 +391,8 @@ export function createReceptionistServer(
     "/api/callbacks",
     "/api/reminders",
     "/api/export",
+    "/oauth/google/start",
+    "/oauth/microsoft/start",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -416,7 +419,12 @@ export function createReceptionistServer(
     const header = req.header("authorization") ?? "";
     const bearer = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
     const queryToken =
-      req.path === "/dashboard" && typeof req.query.token === "string" ? req.query.token : "";
+      (req.path === "/dashboard" ||
+        req.path === "/oauth/google/start" ||
+        req.path === "/oauth/microsoft/start") &&
+      typeof req.query.token === "string"
+        ? req.query.token
+        : "";
     const provided = bearer || queryToken;
     if (provided && tokenMatches(provided, expected)) {
       next();
@@ -471,7 +479,7 @@ export function createReceptionistServer(
     const textBackOnly = store.clientProductTier(client) === "text_back";
     const effectiveMode = textBackOnly ? "failover_only" : mode;
 
-    if (effectiveMode === "failover_only") {
+    if (effectiveMode === "failover_only" && missedCallTextBackEnabled(callConfig)) {
       const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
       if (textBackOnly) {
         const callSid = String(req.body?.CallSid ?? `CA_textback_${Date.now()}`);
@@ -496,13 +504,18 @@ export function createReceptionistServer(
       }
     }
 
+    const holidayToday = isHolidayDate(callConfig, nowProvider());
+    const routedMode =
+      holidayToday && effectiveMode !== "failover_only" ? "out_of_hours" : effectiveMode;
+
     const twiml = buildIncomingRouteTwiml({
       config: callConfig,
-      mode: effectiveMode,
+      mode: routedMode,
       isVip: textBackOnly ? false : isVip,
       wsUrl: getWsUrl(),
       returningCallerName: returning?.callerName,
       clientId: runtime.clientId,
+      holiday: holidayToday,
     });
 
     res.type("text/xml").send(twiml);
@@ -641,8 +654,10 @@ export function createReceptionistServer(
         },
       ];
       if (!existing.booked && (callStatus !== "completed" || relayError)) {
-        const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
-        existing.smsSentIds = [...(existing.smsSentIds ?? []), sent.id];
+        if (missedCallTextBackEnabled(runtime.config)) {
+          const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+          existing.smsSentIds = [...(existing.smsSentIds ?? []), sent.id];
+        }
         existing.unbookedReason =
           existing.unbookedReason ?? "Failover triggered after conversation — missed-call SMS sent";
       }
@@ -650,7 +665,9 @@ export function createReceptionistServer(
       existing.companyName = existing.companyName ?? runtime.companyName;
       store.upsertCall(existing);
     } else if (callStatus !== "completed" || relayError || !existing?.booked) {
-      const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      const sent = missedCallTextBackEnabled(runtime.config)
+        ? await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime())
+        : undefined;
       store.upsertCall({
         callSid,
         callerPhone,
@@ -665,7 +682,7 @@ export function createReceptionistServer(
         booked: false,
         unbookedReason: "Failover triggered — Turnkey missed-call SMS sent",
         transcript: [],
-        smsSentIds: [sent.id],
+        smsSentIds: sent ? [sent.id] : [],
         fsmSynced: false,
         estimatedCostGbp: runtime.config.spendCap.estimatedCostPerSmsGbp,
       });
@@ -697,6 +714,16 @@ export function createReceptionistServer(
     const recordingUrl = req.body?.RecordingUrl ? String(req.body.RecordingUrl) : undefined;
     const recordingSid = req.body?.RecordingSid ? String(req.body.RecordingSid) : undefined;
     const existing = callSid ? store.getCall(callSid) : undefined;
+    if (existing?.recordingDeclined) {
+      // Caller opted out: never keep the recording link, and delete it at Twilio.
+      existing.recordingUrl = undefined;
+      existing.recordingSid = undefined;
+      existing.voicemailUrl = undefined;
+      store.upsertCall(existing);
+      void stopAndDeleteCallRecordings({ callSid, dryRun });
+      res.status(204).end();
+      return;
+    }
     if (existing) {
       existing.recordingUrl = recordingUrl ?? existing.recordingUrl;
       existing.recordingSid = recordingSid ?? existing.recordingSid;

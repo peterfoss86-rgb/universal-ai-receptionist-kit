@@ -5,6 +5,7 @@ import { createCalendarAdapter, type CalendarAdapter } from "../integrations/cal
 import { resolveCalendarAccessToken } from "../integrations/calendarAuth.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
 import { SmsService } from "../integrations/sms.js";
+import { stopAndDeleteCallRecordings } from "../integrations/recordingConsent.js";
 import { TwilioTransferService } from "../integrations/twilioTransfer.js";
 import type { ClientProfile, ResolvedConfig } from "../types/index.js";
 import { resolveClientConfig } from "./hydrate.js";
@@ -85,6 +86,9 @@ export function buildClientRuntime(params: {
     sms,
     store: params.store,
     claudeClient: params.claudeClient,
+    onRecordingDeclined: async (callSid: string) => {
+      await stopAndDeleteCallRecordings({ callSid, dryRun: params.dryRun });
+    },
   });
 
   return {

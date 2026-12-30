@@ -445,8 +445,9 @@ function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): Clien
     customScript: asTrimmed(input.customScript) || existing?.customScript,
     qualificationQuestions: questions,
     transferEnabled: asBool(input.transferEnabled, existing?.transferEnabled !== false),
-    transferNumber: asTrimmed(input.transferNumber) || existing?.transferNumber,
-    onCallNumber: asTrimmed(input.onCallNumber) || existing?.onCallNumber,
+    transferNumber: normaliseUkPhoneToE164(asTrimmed(input.transferNumber)) ?? existing?.transferNumber,
+    onCallNumber:
+      normaliseUkPhoneToE164(asTrimmed(input.onCallNumber)) ?? existing?.onCallNumber,
     voicemailEnabled: asBool(input.voicemailEnabled, existing?.voicemailEnabled === true),
     reminderHoursBefore: Number(input.reminderHoursBefore ?? existing?.reminderHoursBefore ?? 24) || 24,
     staffDiaries: existing?.staffDiaries,

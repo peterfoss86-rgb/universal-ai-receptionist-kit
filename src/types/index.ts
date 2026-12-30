@@ -391,6 +391,8 @@ export interface CallRecord {
   unbookedReason?: string;
   recordingUrl?: string;
   recordingSid?: string;
+  /** Caller asked not to be recorded; recording is stopped and discarded. */
+  recordingDeclined?: boolean;
   callSummary?: string;
   detectedLanguage?: SupportedLanguageCode;
   bookingStartIso?: string;

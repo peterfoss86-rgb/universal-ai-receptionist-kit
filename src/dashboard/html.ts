@@ -756,8 +756,8 @@ export function renderDashboardHtml(params: {
       document.getElementById("faqKnowledge").value = extras.faqKnowledge || "";
       document.getElementById("customScript").value = extras.customScript || "";
       document.getElementById("qualificationQuestions").value = (extras.qualificationQuestions || []).join("\\n");
-      document.getElementById("connectGoogleBtn").setAttribute("href", client ? "/oauth/google/start?clientId=" + encodeURIComponent(client.id) : "#");
-      document.getElementById("connectOutlookBtn").setAttribute("href", client ? "/oauth/microsoft/start?clientId=" + encodeURIComponent(client.id) : "#");
+      document.getElementById("connectGoogleBtn").setAttribute("href", client ? "/oauth/google/start?clientId=" + encodeURIComponent(client.id) + (token ? "&token=" + encodeURIComponent(token) : "") : "#");
+      document.getElementById("connectOutlookBtn").setAttribute("href", client ? "/oauth/microsoft/start?clientId=" + encodeURIComponent(client.id) + (token ? "&token=" + encodeURIComponent(token) : "") : "#");
       const blocked = client && Array.isArray(client.spamBlocklist) ? client.spamBlocklist : [];
       document.getElementById("spamBlocklistText").value = blocked.join("\\n");
       const blockedList = document.getElementById("blockedNumbersList");

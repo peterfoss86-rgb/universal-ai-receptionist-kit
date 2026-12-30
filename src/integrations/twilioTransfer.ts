@@ -1,3 +1,4 @@
+import { transferTargetNumber } from "../clients/extras.js";
 import type { ResolvedConfig } from "../types/index.js";
 
 export interface WarmTransferRequest {
@@ -46,6 +47,18 @@ export class TwilioTransferService {
     const accountSid = (process.env.TWILIO_ACCOUNT_SID ?? "").trim();
     const authToken = (process.env.TWILIO_AUTH_TOKEN ?? "").trim();
 
+    if (!transferTargetNumber(this.config)) {
+      const result: WarmTransferResult = {
+        ok: false,
+        dryRun: this.dryRun,
+        status: "failed",
+        conferenceName,
+        error: "Transfers are switched off for this client",
+      };
+      this.log.push(result);
+      return result;
+    }
+
     if (this.dryRun || !accountSid || !authToken) {
       const result: WarmTransferResult = {
         ok: true,
@@ -70,7 +83,7 @@ export class TwilioTransferService {
     const whisperUrl = `${this.config.publicBaseUrl}/twilio/transfer/whisper?${params.toString()}`;
 
     const form = new URLSearchParams({
-      To: this.config.ownerMobile,
+      To: transferTargetNumber(this.config) ?? "",
       From: this.config.twilioNumber,
       Url: whisperUrl,
       Timeout: "20",
