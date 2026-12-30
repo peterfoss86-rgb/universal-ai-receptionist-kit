@@ -27,6 +27,9 @@ import {
   buildVoicemailTwiml,
   buildWarmTransferDecisionTwiml,
   buildWarmTransferWhisperTwiml,
+  buildHandoverDialTwiml,
+  buildHandoverWhisperTwiml,
+  buildHandoverReturnTwiml,
 } from "./twiml.js";
 import {
   buildGoogleAuthUrl,
@@ -41,7 +44,8 @@ import {
   oauthSetupMessage,
 } from "../integrations/oauth.js";
 import { callLogToCsv, callMatchesSearch } from "../dashboard/csvExport.js";
-import { clientExtras, missedCallTextBackEnabled, isHolidayDate } from "../clients/extras.js";
+import { clientExtras, missedCallTextBackEnabled, isHolidayDate, ringToneFor } from "../clients/extras.js";
+import { handoverTimeoutSeconds, HANDOVER_RETURN_LINE } from "../ai/humanHandover.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
 import { stopAndDeleteCallRecordings } from "../integrations/recordingConsent.js";
 import type {
@@ -516,6 +520,10 @@ export function createReceptionistServer(
       returningCallerName: returning?.callerName,
       clientId: runtime.clientId,
       holiday: holidayToday,
+      ringFirst:
+        !holidayToday &&
+        clientExtras(callConfig).ringFirstEnabled === true &&
+        mode !== "direct_ai_override",
     });
 
     res.type("text/xml").send(twiml);
@@ -533,7 +541,8 @@ export function createReceptionistServer(
   });
 
   // 3. Overflow Fallback -> Routes seamlessly into AI ConversationRelay
-  app.post("/twilio/voice/overflow-fallback", (req, res) => {
+  // 3. Overflow / ring-first fallback -> AI ConversationRelay when nobody answered
+  const aiFallbackAfterRing = (req: Request, res: Response): void => {
     const dialStatus = String(req.body?.DialCallStatus ?? "no-answer");
     if (dialStatus === "completed") {
       res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
@@ -562,6 +571,68 @@ export function createReceptionistServer(
         wsUrl: getWsUrl(),
         returningCallerName: returning?.callerName,
         clientId: runtime.clientId,
+      })
+    );
+  };
+  app.post("/twilio/voice/overflow-fallback", aiFallbackAfterRing);
+  app.post("/twilio/voice/ring-first-fallback", aiFallbackAfterRing);
+
+  // 4b. Smart human handover: whisper to the human, then result handling
+  app.post("/twilio/voice/handover-whisper", (req, res) => {
+    const callSid = String(req.query.callSid ?? req.body?.CallSid ?? "");
+    const runtime = runtimeFromCallSid(callSid);
+    const record = callSid ? store.getCall(callSid) : undefined;
+    const summary = record?.handoverSummary ?? "A caller is waiting.";
+    res.type("text/xml").send(buildHandoverWhisperTwiml(runtime.config, summary));
+  });
+
+  app.post("/twilio/voice/handover-result", async (req, res) => {
+    const callSid = String(req.query.callSid ?? req.body?.CallSid ?? "");
+    const index = Number(req.query.index ?? 0) || 0;
+    const dialStatus = String(req.body?.DialCallStatus ?? "no-answer");
+    const runtime = runtimeFromCallSid(callSid);
+    const record = callSid ? store.getCall(callSid) : undefined;
+    if (dialStatus === "completed") {
+      if (record) {
+        record.handoverState = "connected";
+        record.warmTransferStatus = "accepted";
+        store.upsertCall(record);
+      }
+      res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      return;
+    }
+    const numbers = record?.handoverNumbersTried ?? [];
+    const next = index + 1;
+    if (record && next < numbers.length) {
+      res.type("text/xml").send(
+        buildHandoverDialTwiml(runtime.config, {
+          callSid,
+          number: numbers[next],
+          index: next,
+          timeoutSeconds: handoverTimeoutSeconds(runtime.config),
+        })
+      );
+      return;
+    }
+    // Nobody answered: come back to the AI, queue a priority callback and text the owner.
+    if (record) {
+      record.handoverState = "returned";
+      record.warmTransferStatus = "declined";
+      store.upsertCall(record);
+      const session = runtime.orchestrator.createSession({
+        callSid,
+        callerPhone: record.callerPhone,
+        operatingMode: "direct_ai_override",
+        clientId: record.clientId,
+        companyName: record.companyName,
+      });
+      await runtime.orchestrator.queueHandoverCallback(session);
+    }
+    res.type("text/xml").send(
+      buildHandoverReturnTwiml(runtime.config, {
+        wsUrl: getWsUrl(),
+        clientId: record?.clientId ?? runtime.clientId,
+        greeting: HANDOVER_RETURN_LINE,
       })
     );
   });
@@ -611,7 +682,7 @@ export function createReceptionistServer(
         existing.warmTransferStatus = "accepted";
         store.upsertCall(existing);
       }
-      res.type("text/xml").send(buildWarmTransferDecisionTwiml(digits, { conferenceName }));
+      res.type("text/xml").send(buildWarmTransferDecisionTwiml(digits, { conferenceName, ringTone: ringToneFor(runtime.config) }));
       return;
     }
 
@@ -632,6 +703,30 @@ export function createReceptionistServer(
 
   // 5. Automatic Turnkey Missed-Call SMS Failover (on ConversationRelay timeout/error)
   app.post("/twilio/voice/failover", async (req, res) => {
+    const handoffRaw = typeof req.body?.HandoffData === "string" ? req.body.HandoffData : "";
+    if (handoffRaw.includes("human_handover")) {
+      let handoffCallSid = String(req.body?.CallSid ?? "");
+      try {
+        const parsed = JSON.parse(handoffRaw) as { callSid?: string };
+        if (parsed.callSid) handoffCallSid = parsed.callSid;
+      } catch {
+        // keep CallSid from the request
+      }
+      const record = handoffCallSid ? store.getCall(handoffCallSid) : undefined;
+      const runtime = runtimeFromCallSid(handoffCallSid);
+      const numbers = record?.handoverNumbersTried ?? [];
+      if (record && numbers.length > 0) {
+        res.type("text/xml").send(
+          buildHandoverDialTwiml(runtime.config, {
+            callSid: handoffCallSid,
+            number: numbers[0],
+            index: 0,
+            timeoutSeconds: handoverTimeoutSeconds(runtime.config),
+          })
+        );
+        return;
+      }
+    }
     const runtime = runtimeFromRequest(req);
     const callerPhone = String(req.body?.From ?? "+447700900000");
     const callSid = String(req.body?.CallSid ?? `CA_failover_${Date.now()}`);

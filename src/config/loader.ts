@@ -161,6 +161,14 @@ const CompanyConfigSchema = z.object({
           })
         )
         .optional(),
+      ringFirstEnabled: z.boolean().optional(),
+      ringFirstNumber: z.string().optional(),
+      ringFirstSeconds: z.number().int().min(5).max(60).optional(),
+      ringTone: z.string().optional(),
+      humanHandoverEnabled: z.boolean().optional(),
+      handoverNumbers: z.array(z.string()).optional(),
+      handoverTimeoutSeconds: z.number().int().min(5).max(60).optional(),
+      afterHoursHandover: z.enum(["on_call", "message"]).optional(),
     })
     .optional(),
   smsTemplates: z.object({

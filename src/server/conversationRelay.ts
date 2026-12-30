@@ -6,6 +6,19 @@ import type { CallModeManager } from "../routing/callModes.js";
 import type { ClientProfile, ResolvedConfig } from "../types/index.js";
 import { shouldBlockCaller } from "../triage/spamGuard.js";
 import { conversationRelayLanguageMessage } from "../ai/language.js";
+import {
+  aiDidNotUnderstand,
+  isUnintelligibleUtterance,
+  buildHandoverSummary,
+  callerAskedForPerson,
+  HANDOVER_EMERGENCY_LINE,
+  HANDOVER_LINE,
+  handoverNumberList,
+  humanHandoverEnabled,
+  isHandoverEmergency,
+  type HandoverReason,
+} from "../ai/humanHandover.js";
+import { clientExtras } from "../clients/extras.js";
 
 interface RelayInboundMessage {
   type: "setup" | "prompt" | "interrupt" | "dtmf" | "error";
@@ -59,6 +72,15 @@ export function attachConversationRelayWs(params: {
   wss.on("connection", (ws: WebSocket) => {
     let session: CallSession | null = null;
     let finalised = false;
+    let silenceTimer: ReturnType<typeof setTimeout> | undefined;
+    let silencePrompts = 0;
+    const silenceMs = Number(process.env.SILENCE_PROMPT_MS ?? 8000);
+    const silenceEnabled =
+      process.env.NODE_ENV !== "test" && process.env.SILENCE_HANDLING !== "false" && silenceMs > 0;
+    const clearSilence = () => {
+      if (silenceTimer) clearTimeout(silenceTimer);
+      silenceTimer = undefined;
+    };
     let runtime: ConversationRelayRuntime = fallbackRuntime();
 
     // Twilio ConversationRelay rejects outbound frames containing unknown fields
@@ -124,6 +146,11 @@ export function attachConversationRelayWs(params: {
           return;
         }
 
+        if (msg.customParameters?.handoverReturn === "1" || session.handoverAttempted) {
+          // Welcome greeting already told the caller someone will call back; just continue.
+          return;
+        }
+
         const returningGreeting = runtime.orchestrator.buildReturningGreeting(session);
         if (returningGreeting) {
           safeSend({ type: "text", token: returningGreeting, last: true });
@@ -169,6 +196,16 @@ export function attachConversationRelayWs(params: {
         return;
       }
 
+      if (msg.type === "prompt" || msg.type === "dtmf" || msg.type === "interrupt") {
+        clearSilence();
+        if (msg.type === "prompt" && msg.voicePrompt) silencePrompts = 0;
+      }
+
+      if (msg.type === "prompt" && !msg.voicePrompt && session) {
+        await handleSilence();
+        return;
+      }
+
       if (msg.type === "prompt" && msg.voicePrompt) {
         if (!session) {
           applyRuntime(msg);
@@ -199,7 +236,74 @@ export function attachConversationRelayWs(params: {
           ...(language && language !== "en-GB" ? { lang: language } : {}),
         });
 
-        if (outcome.triggerWarmTransfer && runtime.transferService) {
+        // Smart human handover triggers.
+        const utteranceText = msg.voicePrompt;
+        if (aiDidNotUnderstand(outcome.spokenText) || isUnintelligibleUtterance(utteranceText)) {
+          session.notUnderstoodCount = (session.notUnderstoodCount ?? 0) + 1;
+        } else {
+          session.notUnderstoodCount = 0;
+        }
+        let handoverReason: HandoverReason | undefined;
+        if (!session.handoverAttempted && !outcome.endCall && humanHandoverEnabled(runtime.config)) {
+          const prior = session.record.transcript
+            .filter((t) => t.speaker === "caller")
+            .map((t) => t.text)
+            .join(" ");
+          if (isHandoverEmergency(utteranceText, prior) || outcome.handoffData?.reason === "level1_urgent") {
+            handoverReason = "emergency";
+          } else if (callerAskedForPerson(utteranceText)) {
+            handoverReason = "caller_request";
+          } else if (
+            session.record.callerSentiment === "frustrated" ||
+            session.record.angerLevel === "frustrated" ||
+            session.record.angerLevel === "angry"
+          ) {
+            handoverReason = "frustrated";
+          } else if ((session.notUnderstoodCount ?? 0) >= 2) {
+            handoverReason = "not_understood";
+          } else if (outcome.triggerWarmTransfer) {
+            handoverReason = "emergency";
+          }
+        }
+
+        if (handoverReason) {
+          const outOfHours = session.operatingMode === "out_of_hours";
+          const afterHoursRule = clientExtras(runtime.config).afterHoursHandover ?? "message";
+          const numbers = handoverNumberList(runtime.config, { outOfHours });
+          const takeMessage = outOfHours && afterHoursRule !== "on_call";
+          session.handoverAttempted = true;
+          session.warmTransferRequested = true;
+          if (takeMessage || numbers.length === 0) {
+            session.record.handoverReason = handoverReason;
+            session.record.handoverSummary = buildHandoverSummary(session.record);
+            session.record.handoverState = "returned";
+            await runtime.orchestrator.queueHandoverCallback(session);
+            safeSend({
+              type: "text",
+              token:
+                "I'm sorry, there's nobody available to take your call right now, but someone will call you back shortly. Can I take your name and the best number to reach you?",
+              last: true,
+            });
+            return;
+          }
+          session.record.handoverReason = handoverReason;
+          session.record.handoverSummary = buildHandoverSummary(session.record);
+          session.record.handoverState = "dialing";
+          session.record.handoverNumbersTried = numbers;
+          runtime.orchestrator.persistSessionRecord(session);
+          safeSend({
+            type: "text",
+            token: handoverReason === "emergency" ? HANDOVER_EMERGENCY_LINE : HANDOVER_LINE,
+            last: true,
+          });
+          safeSend({
+            type: "end",
+            handoffData: JSON.stringify({ action: "human_handover", reason: handoverReason, callSid: session.callSid }),
+          });
+          return;
+        }
+
+        if (outcome.triggerWarmTransfer && runtime.transferService && !session.handoverAttempted) {
           const summary =
             (typeof outcome.handoffData?.summary === "string" && outcome.handoffData.summary) ||
             session.record.extractedFields.issue ||
@@ -235,9 +339,47 @@ export function attachConversationRelayWs(params: {
           });
         }
       }
+      if (session && !finalised) armSilence();
     });
 
+    const armSilence = () => {
+      clearSilence();
+      if (!silenceEnabled || finalised) return;
+      silenceTimer = setTimeout(() => {
+        void handleSilence();
+      }, silenceMs);
+      silenceTimer.unref?.();
+    };
+
+    async function handleSilence(): Promise<void> {
+      if (!session || finalised) return;
+      silencePrompts += 1;
+      if (silencePrompts === 1) {
+        safeSend({
+          type: "text",
+          token: "Hello, are you still there? I'm happy to help whenever you're ready.",
+          last: true,
+        });
+        armSilence();
+        return;
+      }
+      finalised = true;
+      safeSend({
+        type: "text",
+        token: `I can't hear anything, so I'll end the call here. We'll send you a text in case you'd like to get back in touch. Goodbye from ${runtime.config.companyName}.`,
+        last: true,
+      });
+      try {
+        await runtime.orchestrator.sendSilenceFollowUp(session);
+      } catch {
+        // never block hang-up on a text failure
+      }
+      await runtime.orchestrator.finaliseCall(session);
+      safeSend({ type: "end", handoffData: JSON.stringify({ reason: "caller_silent" }) });
+    }
+
     ws.on("close", async () => {
+      clearSilence();
       if (session && !finalised) {
         finalised = true;
         await runtime.orchestrator.finaliseCall(session);

@@ -397,7 +397,7 @@ describe("Failover route preserves an existing conversation", () => {
 });
 
 describe("Dry-run warm transfer keeps ConversationRelay alive", () => {
-  it("speaks the turn, does not send end, and does not drop the websocket on a dry-run transfer", async () => {
+  it("speaks the handover line and ends the relay with human_handover data so the call is dialled to a person", async () => {
     const claudeClient = claudeClientFromHandler(() => ({
       spokenText:
         "I'm really sorry you've been left in the cold — I'm putting you through to Dave Miller now.",
@@ -437,10 +437,13 @@ describe("Dry-run warm transfer keeps ConversationRelay alive", () => {
         await new Promise((r) => setTimeout(r, 50));
       }
 
-      expect(frames.some((f) => f.type === "text" && String(f.token).includes("really sorry"))).toBe(true);
-      expect(frames.some((f) => f.type === "end")).toBe(false);
-      expect(ws.readyState).toBe(WebSocket.OPEN);
-      expect(bundle.store.getCall("CA_DRY_TRANSFER")?.warmTransferStatus).toBe("dry_run");
+      // Smart human handover: the AI says the handover line, then ends the relay session with
+      // handoff data so the <Connect action> (/twilio/voice/failover) returns the <Dial> TwiML.
+      expect(frames.some((f) => f.type === "text" && String(f.token).includes("put you through"))).toBe(true);
+      const end = frames.find((f) => f.type === "end");
+      expect(end).toBeDefined();
+      expect(String(end?.handoffData)).toContain("human_handover");
+      expect(bundle.store.getCall("CA_DRY_TRANSFER")?.handoverState).toBe("dialing");
     } finally {
       ws.close();
       await stopServer(bundle);

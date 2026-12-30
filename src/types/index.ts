@@ -295,6 +295,22 @@ export interface ClientExtras {
   reminderHoursBefore?: number;
   reviewUrl?: string;
   staffDiaries?: Array<{ name: string; calendarId?: string; transferNumber?: string }>;
+  /** Ring the business first: dial the owner/staff phone before the AI answers. Off by default. */
+  ringFirstEnabled?: boolean;
+  /** Phone rung first (defaults to the transfer number, then the owner mobile). */
+  ringFirstNumber?: string;
+  /** Seconds to ring before the AI takes over (5-60, default 20). */
+  ringFirstSeconds?: number;
+  /** Ringtone callers hear while a <Dial> rings. Defaults to "uk". */
+  ringTone?: string;
+  /** Smart human handover (live transfer to a person). On unless switched off. */
+  humanHandoverEnabled?: boolean;
+  /** Human numbers tried in order (owner, staff, on-call). */
+  handoverNumbers?: string[];
+  /** Seconds to ring each human number (5-60, default 20). */
+  handoverTimeoutSeconds?: number;
+  /** Out of hours: transfer to the on-call number, or take a message. Default message. */
+  afterHoursHandover?: "on_call" | "message";
 }
 
 export interface CalendarConnection {
@@ -393,6 +409,11 @@ export interface CallRecord {
   recordingSid?: string;
   /** Caller asked not to be recorded; recording is stopped and discarded. */
   recordingDeclined?: boolean;
+  /** Smart human handover state for this call. */
+  handoverState?: "dialing" | "connected" | "returned";
+  handoverReason?: string;
+  handoverSummary?: string;
+  handoverNumbersTried?: string[];
   callSummary?: string;
   detectedLanguage?: SupportedLanguageCode;
   bookingStartIso?: string;

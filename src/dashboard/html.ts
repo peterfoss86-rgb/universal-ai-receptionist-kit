@@ -489,6 +489,43 @@ export function renderDashboardHtml(params: {
         <textarea id="holidayDates" rows="2"></textarea>
         <label><input type="checkbox" id="missedCallTextBackEnabled" checked /> Missed-call text-back</label>
         <label><input type="checkbox" id="voicemailEnabled" /> Voicemail fallback if the AI cannot take the call</label>
+        <label><input type="checkbox" id="ringFirstEnabled" /> Ring the business first: ring the owner or staff phone before the AI answers (off by default)</label>
+        <div class="form-grid">
+          <div>
+            <label for="ringFirstNumber">Ring-first phone (optional)</label>
+            <input id="ringFirstNumber" type="text" placeholder="Leave blank to use the transfer number or owner mobile" />
+          </div>
+          <div>
+            <label for="ringFirstSeconds">Ring for (seconds, default 20)</label>
+            <input id="ringFirstSeconds" type="number" min="5" max="60" placeholder="20" />
+          </div>
+          <div>
+            <label for="ringTone">Ringtone callers hear</label>
+            <select id="ringTone">
+              <option value="uk">United Kingdom (default)</option>
+              <option value="ie">Ireland</option>
+              <option value="au">Australia</option>
+              <option value="us">United States</option>
+            </select>
+          </div>
+        </div>
+        <p class="muted">Whoever answers must press 1 to accept, so a voicemail pickup never takes the call. If nobody answers, it's busy or declined, the AI receptionist takes over.</p>
+        <label><input type="checkbox" id="humanHandoverEnabled" checked /> Smart human handover: put the caller through to a person if they ask, are frustrated, aren't understood twice, or it's an emergency</label>
+        <label for="handoverNumbers">Handover numbers, tried in order (one per line)</label>
+        <textarea id="handoverNumbers" rows="2" placeholder="Leave blank to use the transfer number, on-call number, then owner mobile"></textarea>
+        <div class="form-grid">
+          <div>
+            <label for="handoverTimeoutSeconds">Ring each person for (seconds, default 20)</label>
+            <input id="handoverTimeoutSeconds" type="number" min="5" max="60" placeholder="20" />
+          </div>
+          <div>
+            <label for="afterHoursHandover">Out of hours</label>
+            <select id="afterHoursHandover">
+              <option value="message">Take a message and arrange a callback</option>
+              <option value="on_call">Transfer to the on-call number</option>
+            </select>
+          </div>
+        </div>
         <label><input type="checkbox" id="jobWebhookEnabled" /> Send a JSON job card to the webhook on booking or cancel</label>
         <label for="faqKnowledge">FAQ / knowledge box</label>
         <textarea id="faqKnowledge" rows="4" placeholder="Parking is behind the shop. We take card and bank transfer."></textarea>
@@ -752,6 +789,14 @@ export function renderDashboardHtml(params: {
       document.getElementById("holidayDates").value = (extras.holidayDates || []).join("\\n");
       document.getElementById("missedCallTextBackEnabled").checked = extras.missedCallTextBackEnabled !== false;
       document.getElementById("voicemailEnabled").checked = extras.voicemailEnabled === true;
+      document.getElementById("ringFirstEnabled").checked = extras.ringFirstEnabled === true;
+      document.getElementById("ringFirstNumber").value = extras.ringFirstNumber || "";
+      document.getElementById("ringFirstSeconds").value = extras.ringFirstSeconds != null ? String(extras.ringFirstSeconds) : "20";
+      document.getElementById("ringTone").value = extras.ringTone || "uk";
+      document.getElementById("humanHandoverEnabled").checked = extras.humanHandoverEnabled !== false;
+      document.getElementById("handoverNumbers").value = (extras.handoverNumbers || []).join("\n");
+      document.getElementById("handoverTimeoutSeconds").value = extras.handoverTimeoutSeconds != null ? String(extras.handoverTimeoutSeconds) : "20";
+      document.getElementById("afterHoursHandover").value = extras.afterHoursHandover || "message";
       document.getElementById("jobWebhookEnabled").checked = extras.jobWebhookEnabled === true;
       document.getElementById("faqKnowledge").value = extras.faqKnowledge || "";
       document.getElementById("customScript").value = extras.customScript || "";
@@ -869,6 +914,14 @@ export function renderDashboardHtml(params: {
         qualificationQuestions: document.getElementById("qualificationQuestions").value,
         transferNumber: document.getElementById("transferNumber").value,
         voicemailEnabled: document.getElementById("voicemailEnabled").checked,
+        ringFirstEnabled: document.getElementById("ringFirstEnabled").checked,
+        ringFirstNumber: document.getElementById("ringFirstNumber").value,
+        ringFirstSeconds: document.getElementById("ringFirstSeconds").value,
+        ringTone: document.getElementById("ringTone").value,
+        humanHandoverEnabled: document.getElementById("humanHandoverEnabled").checked,
+        handoverNumbers: document.getElementById("handoverNumbers").value,
+        handoverTimeoutSeconds: document.getElementById("handoverTimeoutSeconds").value,
+        afterHoursHandover: document.getElementById("afterHoursHandover").value,
       };
       setStatus("formStatus", "Saving...");
       const res = await fetch(id ? "/api/clients/" + encodeURIComponent(id) : "/api/clients", {

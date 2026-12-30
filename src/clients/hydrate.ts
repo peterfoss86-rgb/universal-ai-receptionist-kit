@@ -67,6 +67,14 @@ export interface SimpleClientInput {
   voicemailEnabled?: unknown;
   reminderHoursBefore?: unknown;
   staffDiaries?: unknown;
+  ringFirstEnabled?: unknown;
+  ringFirstNumber?: unknown;
+  ringFirstSeconds?: unknown;
+  ringTone?: unknown;
+  humanHandoverEnabled?: unknown;
+  handoverNumbers?: unknown;
+  handoverTimeoutSeconds?: unknown;
+  afterHoursHandover?: unknown;
 }
 
 export class ClientValidationError extends Error {
@@ -384,6 +392,44 @@ export function hydrateCompanyConfig(params: {
   }
 }
 
+function parseRingFirstSeconds(raw: unknown, existing?: number): number {
+  if (raw === undefined || raw === null || raw === "") return existing ?? 20;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return existing ?? 20;
+  return Math.min(60, Math.max(5, n));
+}
+
+export const VALID_RING_TONES = [
+  "at", "au", "be", "bg", "br", "ch", "cl", "cn", "cz", "de", "dk", "ee", "es", "fi", "fr",
+  "gr", "hu", "il", "in", "it", "jp", "lt", "mx", "my", "nl", "no", "nz", "ph", "pl", "pt",
+  "ru", "se", "sg", "th", "uk", "us", "us-old", "tw", "ve", "za",
+];
+
+function parseRingTone(raw: unknown, existing?: string): string {
+  const value = asTrimmed(raw).toLowerCase();
+  if (value && VALID_RING_TONES.includes(value)) return value;
+  if (!value && raw !== undefined && raw !== null) return existing ?? "uk";
+  return existing ?? "uk";
+}
+
+function parseNumberList(raw: unknown, existing?: string[]): string[] | undefined {
+  if (raw === undefined || raw === null) return existing;
+  const text = Array.isArray(raw) ? raw.map((v) => String(v)).join("\n") : String(raw);
+  const out: string[] = [];
+  for (const part of text.split(/[\n,;]+/)) {
+    const n = normaliseUkPhoneToE164(part.trim());
+    if (n && !out.includes(n)) out.push(n);
+  }
+  return out;
+}
+
+function parseHandoverTimeout(raw: unknown, existing?: number): number {
+  if (raw === undefined || raw === null || raw === "") return existing ?? 20;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return existing ?? 20;
+  return Math.min(60, Math.max(5, n));
+}
+
 function parseCalendarProvider(
   raw: unknown,
   fallback: CompanyConfig["calendar"]["provider"]
@@ -451,6 +497,23 @@ function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): Clien
     voicemailEnabled: asBool(input.voicemailEnabled, existing?.voicemailEnabled === true),
     reminderHoursBefore: Number(input.reminderHoursBefore ?? existing?.reminderHoursBefore ?? 24) || 24,
     staffDiaries: existing?.staffDiaries,
+    ringFirstEnabled: asBool(input.ringFirstEnabled, existing?.ringFirstEnabled === true),
+    ringFirstNumber:
+      normaliseUkPhoneToE164(asTrimmed(input.ringFirstNumber)) ??
+      (input.ringFirstNumber !== undefined && !asTrimmed(input.ringFirstNumber)
+        ? undefined
+        : existing?.ringFirstNumber),
+    ringFirstSeconds: parseRingFirstSeconds(input.ringFirstSeconds, existing?.ringFirstSeconds),
+    ringTone: parseRingTone(input.ringTone, existing?.ringTone),
+    humanHandoverEnabled: asBool(input.humanHandoverEnabled, existing?.humanHandoverEnabled !== false),
+    handoverNumbers: parseNumberList(input.handoverNumbers, existing?.handoverNumbers),
+    handoverTimeoutSeconds: parseHandoverTimeout(input.handoverTimeoutSeconds, existing?.handoverTimeoutSeconds),
+    afterHoursHandover:
+      asTrimmed(input.afterHoursHandover).toLowerCase() === "on_call"
+        ? "on_call"
+        : asTrimmed(input.afterHoursHandover).toLowerCase() === "message"
+          ? "message"
+          : existing?.afterHoursHandover ?? "message",
   };
 }
 

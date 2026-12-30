@@ -119,3 +119,29 @@ export function transferTargetNumber(config: CompanyConfig | ResolvedConfig): st
   const normalised = candidate ? normaliseUkPhoneToE164(candidate) : null;
   return normalised ?? config.ownerMobile;
 }
+
+export const DEFAULT_RING_FIRST_SECONDS = 20;
+
+/** Number to ring first when "ring the business first" is on, else undefined. */
+export function ringFirstTarget(
+  config: CompanyConfig | ResolvedConfig
+): { number: string; seconds: number } | undefined {
+  const extras = clientExtras(config);
+  if (extras.ringFirstEnabled !== true) return undefined;
+  const number =
+    normaliseUkPhoneToE164(extras.ringFirstNumber) ??
+    normaliseUkPhoneToE164(extras.transferNumber) ??
+    config.ownerMobile;
+  if (!number) return undefined;
+  const seconds =
+    typeof extras.ringFirstSeconds === "number" && extras.ringFirstSeconds >= 5
+      ? Math.min(60, extras.ringFirstSeconds)
+      : DEFAULT_RING_FIRST_SECONDS;
+  return { number, seconds };
+}
+
+/** Ringtone callers hear while a Dial rings out. Per-client, default UK. */
+export function ringToneFor(config: CompanyConfig | ResolvedConfig): string {
+  const value = clientExtras(config).ringTone?.trim().toLowerCase();
+  return value && /^[a-z]{2}(-old)?$/.test(value) ? value : "uk";
+}

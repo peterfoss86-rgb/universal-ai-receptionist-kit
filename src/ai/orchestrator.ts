@@ -26,6 +26,7 @@ import type {
 } from "../types/index.js";
 import { clientExtras, callerDeclinedRecording, recordingEnabled } from "../clients/extras.js";
 import { answerFromFaq } from "./faq.js";
+import { mannersReply, normaliseUkSlang, offTopicReply, stripEndearments, unknownBusinessFactReply } from "./manners.js";
 import { detectCallerLanguage } from "./language.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
 
@@ -53,6 +54,9 @@ export interface CallSession {
   postcodeAttempts: number;
   postcodeSmsFallbackSent: boolean;
   callbackConfirmed: boolean;
+  /** Consecutive turns the AI could not understand the caller. */
+  notUnderstoodCount?: number;
+  handoverAttempted?: boolean;
 }
 
 const NON_NAME_WORDS = new Set([
@@ -696,6 +700,27 @@ export class ConversationOrchestrator {
       params.callerPhone,
       params.clientId
     );
+    const resumed = this.store.getCall(params.callSid);
+    if (resumed && (resumed.handoverState === "returned" || resumed.handoverState === "dialing")) {
+      // Caller came back to the AI after a human handover was not answered: keep their details.
+      return {
+        callSid: params.callSid,
+        callerPhone: params.callerPhone,
+        operatingMode: params.operatingMode,
+        startedAtMs: nowMs,
+        returningCaller,
+        record: resumed,
+        lastInterrupted: false,
+        safetyBlocked: false,
+        warmTransferRequested: true,
+        outOfHoursQuiet: params.operatingMode === "out_of_hours",
+        lastAskedField: null,
+        postcodeAttempts: 0,
+        postcodeSmsFallbackSent: false,
+        callbackConfirmed: false,
+        handoverAttempted: true,
+      };
+    }
 
     const record: CallRecord = {
       callSid: params.callSid,
@@ -738,6 +763,46 @@ export class ConversationOrchestrator {
       postcodeSmsFallbackSent: false,
       callbackConfirmed: false,
     };
+  }
+
+  /** Text the caller after a silent call ends, unless texts are suppressed. */
+  async sendSilenceFollowUp(session: CallSession): Promise<void> {
+    const sent = await this.sms.sendSms({
+      to: session.callerPhone,
+      body: `${this.config.companyName}: Sorry we couldn't hear you on your call. Reply to this text or call us back and we'll be happy to help.`,
+      purpose: "caller_callback",
+    });
+    session.record.smsSentIds = [...(session.record.smsSentIds ?? []), sent.id];
+    this.store.upsertCall(session.record);
+  }
+
+  persistSessionRecord(session: CallSession): void {
+    this.store.upsertCall(session.record);
+  }
+
+  /** Queue the caller for a priority callback after a handover nobody answered. */
+  async queueHandoverCallback(session: CallSession): Promise<void> {
+    const record = session.record;
+    this.store.upsertCallback({
+      id: `cb_${session.callSid}`,
+      clientId: record.clientId ?? "default",
+      callSid: session.callSid,
+      callerPhone: session.callerPhone,
+      callerName: record.callerName,
+      reason: `Priority callback: nobody answered the transfer (${record.handoverReason ?? "handover"})`,
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const summary = record.handoverSummary ? ` ${record.handoverSummary}` : "";
+    const sent = await this.sms.sendSms({
+      to: this.config.ownerMobile,
+      body: `[PRIORITY CALLBACK] Nobody answered the transfer for ${session.callerPhone}.${summary} Please ring them back shortly.`,
+      purpose: "owner_alert",
+    });
+    record.smsSentIds = [...(record.smsSentIds ?? []), sent.id];
+    record.priorityEscalation = true;
+    this.store.upsertCall(record);
   }
 
   private applyCallerSentiment(
@@ -1222,12 +1287,28 @@ export class ConversationOrchestrator {
   }
 
   async handleCallerTurn(session: CallSession, utterance: string): Promise<TurnOutcome> {
+    const outcome = await this.handleCallerTurnInner(session, utterance);
+    // Professional language guard: never use terms of endearment or overly casual address.
+    const cleaned = stripEndearments(outcome.spokenText);
+    if (cleaned !== outcome.spokenText) {
+      outcome.spokenText = cleaned;
+      const last = session.record.transcript[session.record.transcript.length - 1];
+      if (last && last.speaker === "ai") {
+        last.text = cleaned;
+        this.store.upsertCall(session.record);
+      }
+    }
+    return outcome;
+  }
+
+  private async handleCallerTurnInner(session: CallSession, rawUtterance: string): Promise<TurnOutcome> {
     const t0 = performance.now();
+    const utterance = normaliseUkSlang(rawUtterance);
     const nowIso = new Date().toISOString();
 
     session.record.transcript.push({
       speaker: "caller",
-      text: utterance,
+      text: rawUtterance,
       timestamp: nowIso,
       interrupted: session.lastInterrupted || undefined,
     });
@@ -1337,6 +1418,23 @@ export class ConversationOrchestrator {
       };
     }
 
+    const manners = mannersReply(rawUtterance, this.config.companyName) ?? (() => {
+      const off = offTopicReply(rawUtterance);
+      return off ? { spokenText: off, kind: "small_talk" as const } : undefined;
+    })();
+    if (manners) {
+      const spokenText = manners.spokenText;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
     const extras = clientExtras(this.config);
     if (extras.multilingualEnabled && !session.record.detectedLanguage) {
       session.record.detectedLanguage = detectCallerLanguage(
@@ -1345,7 +1443,9 @@ export class ConversationOrchestrator {
       );
     }
 
-    const faqAnswer = answerFromFaq(utterance, extras.faqKnowledge);
+    const faqAnswer =
+      answerFromFaq(utterance, extras.faqKnowledge) ??
+      unknownBusinessFactReply(utterance);
     if (faqAnswer && !/\b(?:book|slot|appointment|how much|price)\b/i.test(utterance)) {
       const spokenText = faqAnswer;
       const latencyMs = Math.round(performance.now() - t0);

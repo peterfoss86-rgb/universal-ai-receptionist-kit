@@ -1,5 +1,5 @@
 import { renderTemplate } from "../config/loader.js";
-import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber } from "../clients/extras.js";
+import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber, ringFirstTarget, ringToneFor } from "../clients/extras.js";
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
 
 function escapeXml(str: string): string {
@@ -177,8 +177,30 @@ export function buildOverflowScreenTwiml(config: ResolvedConfig): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
-    `  <Dial timeout="${config.overflowRingSeconds}" action="${escapeXml(overflowActionUrl)}">`,
+    `  <Dial timeout="${config.overflowRingSeconds}" action="${escapeXml(overflowActionUrl)}" ringTone="${escapeXml(ringToneFor(config))}">`,
     `    <Number url="${escapeXml(screenUrl)}">${escapeXml(transferTargetNumber(config) ?? config.ownerMobile)}</Number>`,
+    "  </Dial>",
+    "</Response>",
+  ].join("\n");
+}
+
+/**
+ * Per-client "Ring the business first" mode (off by default).
+ * Dials the owner/staff phone for ringFirstSeconds (default 20). The called phone hears a
+ * press-1 whisper, so a voicemail pickup never presses 1 and counts as no answer.
+ * answerOnBridge keeps the caller hearing ringing until a person accepts.
+ * No answer, busy, declined or voicemail -> action falls through to the AI receptionist.
+ */
+export function buildRingFirstTwiml(config: ResolvedConfig): string | undefined {
+  const target = ringFirstTarget(config);
+  if (!target) return undefined;
+  const screenUrl = `${config.publicBaseUrl}/twilio/voice/screen`;
+  const actionUrl = `${config.publicBaseUrl}/twilio/voice/ring-first-fallback`;
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Dial timeout="${target.seconds}" action="${escapeXml(actionUrl)}" method="POST" answerOnBridge="true" ringTone="${escapeXml(ringToneFor(config))}">`,
+    `    <Number url="${escapeXml(screenUrl)}">${escapeXml(target.number)}</Number>`,
     "  </Dial>",
     "</Response>",
   ].join("\n");
@@ -236,7 +258,7 @@ export function buildWarmTransferWhisperTwiml(params: {
 
 export function buildWarmTransferDecisionTwiml(
   digits: string | undefined,
-  opts: { conferenceName?: string } = {}
+  opts: { conferenceName?: string; ringTone?: string } = {}
 ): string {
   if (digits === "1") {
     const lines = [
@@ -246,7 +268,7 @@ export function buildWarmTransferDecisionTwiml(
     ];
     if (opts.conferenceName) {
       lines.push(
-        `  <Dial><Conference startConferenceOnEnter="true" endConferenceOnExit="true">${escapeXml(opts.conferenceName)}</Conference></Dial>`
+        `  <Dial ringTone="${escapeXml(opts.ringTone ?? "uk")}"><Conference startConferenceOnEnter="true" endConferenceOnExit="true">${escapeXml(opts.conferenceName)}</Conference></Dial>`
       );
     }
     lines.push("</Response>");
@@ -261,11 +283,11 @@ export function buildWarmTransferDecisionTwiml(
   ].join("\n");
 }
 
-export function buildColdTransferTwiml(targetNumber: string): string {
+export function buildColdTransferTwiml(targetNumber: string, ringTone = "uk"): string {
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
-    `  <Dial>${escapeXml(targetNumber)}</Dial>`,
+    `  <Dial ringTone="${escapeXml(ringTone)}">${escapeXml(targetNumber)}</Dial>`,
     "</Response>",
   ].join("\n");
 }
@@ -298,13 +320,18 @@ export function buildIncomingRouteTwiml(params: {
   returningCallerName?: string;
   clientId?: string;
   holiday?: boolean;
+  ringFirst?: boolean;
 }): string {
   if (params.mode === "failover_only") {
     return buildFailoverVoiceTwiml(params.config);
   }
+  if (params.ringFirst === true) {
+    const ringFirst = buildRingFirstTwiml(params.config);
+    if (ringFirst) return ringFirst;
+  }
   const vipTarget = params.isVip ? transferTargetNumber(params.config) : undefined;
   if (params.isVip && vipTarget) {
-    return buildColdTransferTwiml(vipTarget);
+    return buildColdTransferTwiml(vipTarget, ringToneFor(params.config));
   }
   if (params.mode === "overflow") {
     return buildOverflowScreenTwiml(params.config);
@@ -320,4 +347,66 @@ export function buildIncomingRouteTwiml(params: {
     afterHours,
     holiday: params.holiday,
   });
+}
+
+/**
+ * Smart human handover: dials one human number from the live call.
+ * The human hears a short whisper (caller name, issue, postcode) and must press 1,
+ * so a voicemail pickup never swallows the call. No answer / busy / declined ->
+ * action tries the next number, then returns the caller to the AI.
+ */
+export function buildHandoverDialTwiml(
+  config: ResolvedConfig,
+  params: { callSid: string; number: string; index: number; timeoutSeconds: number }
+): string {
+  const base = config.publicBaseUrl;
+  const whisper = `${base}/twilio/voice/handover-whisper?callSid=${encodeURIComponent(params.callSid)}`;
+  const action = `${base}/twilio/voice/handover-result?callSid=${encodeURIComponent(params.callSid)}&index=${params.index}`;
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Dial timeout="${params.timeoutSeconds}" action="${escapeXml(action)}" method="POST" answerOnBridge="true" ringTone="${escapeXml(ringToneFor(config))}">`,
+    `    <Number url="${escapeXml(whisper)}">${escapeXml(params.number)}</Number>`,
+    "  </Dial>",
+    "</Response>",
+  ].join("\n");
+}
+
+export function buildHandoverWhisperTwiml(config: ResolvedConfig, summary: string): string {
+  const resultUrl = `${config.publicBaseUrl}/twilio/voice/screen-result`;
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Gather numDigits="1" timeout="6" action="${escapeXml(resultUrl)}">`,
+    `    <Say language="en-GB">Incoming call for ${escapeXml(config.companyName)}. ${escapeXml(summary)} Press 1 to accept.</Say>`,
+    "  </Gather>",
+    "  <Hangup/>",
+    "</Response>",
+  ].join("\n");
+}
+
+/** Returns the caller to the AI receptionist after nobody answered the handover. */
+export function buildHandoverReturnTwiml(
+  config: ResolvedConfig,
+  opts: { wsUrl: string; clientId?: string; greeting: string }
+): string {
+  const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
+  const effectiveVoiceId =
+    process.env.ELEVENLABS_VOICE_ID?.trim() ||
+    config.voice.elevenLabsVoiceId?.trim() ||
+    config.voice.voiceId;
+  const hints = buildConversationRelayHints(config);
+  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(opts.greeting)}" dtmfDetection="true" interruptible="true"`;
+  const params = [`      <Parameter name="handoverReturn" value="1" />`];
+  if (opts.clientId) params.unshift(`      <Parameter name="clientId" value="${escapeXml(opts.clientId)}" />`);
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Connect action="${escapeXml(failoverUrl)}">`,
+    `${relayOpen}>`,
+    ...params,
+    "    </ConversationRelay>",
+    "  </Connect>",
+    "</Response>",
+  ].join("\n");
 }
