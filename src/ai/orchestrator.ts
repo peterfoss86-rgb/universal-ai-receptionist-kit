@@ -29,6 +29,7 @@ import { answerFromFaq } from "./faq.js";
 import { mannersReply, normaliseUkSlang, offTopicReply, stripEndearments, unknownBusinessFactReply } from "./manners.js";
 import { detectCallerLanguage } from "./language.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
+import { matchStaffDiary } from "../clients/staffDiaries.js";
 
 export interface TurnOutcome {
   spokenText: string;
@@ -1070,7 +1071,7 @@ export class ConversationOrchestrator {
     const targetDate = explicitDate ?? tomorrowYmd;
     const preference = opts.timePreference;
 
-    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration, session.record.staffName);
     if (slots.length === 0) {
       if (explicitDate) {
         const next = await this.findNextAvailableSlot(addDaysYmd(explicitDate, 1), duration, preference, 7);
@@ -1124,6 +1125,7 @@ export class ConversationOrchestrator {
       startIso: chosen.startIso,
       durationMinutes: duration,
       notes: session.record.extractedFields.issue ?? session.record.extractedFields.details,
+      staffName: session.record.staffName,
     });
 
     if (!booked.ok) return { booked: false };
@@ -1133,6 +1135,7 @@ export class ConversationOrchestrator {
     session.record.bookingStartIso = booked.booking.startIso;
     session.record.bookingEndIso = booked.booking.endIso;
     session.record.serviceRequested = serviceName;
+    session.record.staffName = booked.booking.staffName ?? session.record.staffName;
     session.record.category = "Booked";
     this.store.upsertBooking({ ...booked.booking, clientId: session.record.clientId });
     await dispatchJobWebhook({
@@ -1208,7 +1211,7 @@ export class ConversationOrchestrator {
       session.record.extractedFields.preferredDate ??
       addDaysYmd(ymdFromUtcDate(new Date()), 1);
 
-    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration, session.record.staffName);
     if (slots.length === 0) {
       const next = await this.findNextAvailableSlot(addDaysYmd(targetDate, 1), duration, preference, 7);
       return {
@@ -1518,6 +1521,11 @@ export class ConversationOrchestrator {
     }
 
     const matchedService = this.matchService(utterance);
+    const matchedStaff = matchStaffDiary(utterance, this.config.extras?.staffDiaries);
+    if (matchedStaff) {
+      session.record.staffName = matchedStaff.name;
+      session.record.extractedFields.staffName = matchedStaff.name;
+    }
     if (matchedService) {
       session.record.serviceRequested = matchedService.name;
       session.record.extractedFields.service = matchedService.name;

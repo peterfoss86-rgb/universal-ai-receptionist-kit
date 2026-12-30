@@ -3,6 +3,7 @@ import path from "node:path";
 import { loadConfigFromDisk } from "./config/loader.js";
 import { initializeStorePersistence } from "./dashboard/redisPersistence.js";
 import { createReceptionistServer } from "./server/app.js";
+import { startReminderScheduler } from "./dashboard/reminders.js";
 
 const configPath =
   process.env.COMPANY_CONFIG_PATH ?? path.resolve("config/firm-config.json");
@@ -54,6 +55,7 @@ async function main(): Promise<void> {
     );
     console.log(`Dashboard: http://localhost:${port}/dashboard`);
     console.log(`[persistence] storage=${persistence.mode}`);
+    startReminderScheduler({ run: () => bundle.runReminders() });
   });
 }
 

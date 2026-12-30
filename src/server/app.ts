@@ -47,6 +47,9 @@ import { callLogToCsv, callMatchesSearch } from "../dashboard/csvExport.js";
 import { clientExtras, missedCallTextBackEnabled, isHolidayDate, ringToneFor } from "../clients/extras.js";
 import { handoverTimeoutSeconds, HANDOVER_RETURN_LINE } from "../ai/humanHandover.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
+import { extractRequestedDateYmd, extractTimeOfDayPreference, pickMatchingSlot } from "../ai/orchestrator.js";
+import { runDueReminders } from "../dashboard/reminders.js";
+import { buildForwardingGuide, buildGoLiveChecklist, renderGoLiveHtml } from "../dashboard/goLive.js";
 import { stopAndDeleteCallRecordings } from "../integrations/recordingConsent.js";
 import type {
   ClientProfile,
@@ -110,6 +113,7 @@ export interface ReceptionistServerBundle {
   modeManager: CallModeManager;
   orchestrator: ConversationOrchestrator;
   transferService: TwilioTransferService;
+  runReminders: () => Promise<{ sentCount: number }>;
 }
 
 function requestOrigin(req: Request, fallbackBaseUrl: string): string {
@@ -914,12 +918,78 @@ export function createReceptionistServer(
       }
     }
     if (upper.startsWith("RESCHEDULE") || upper.startsWith("MOVE ")) {
+      const booking = store.findActiveBookingForCaller(from, runtime.clientId);
+      if (!booking) {
+        await runtime.sms.sendSms({
+          to: from,
+          body: `${runtime.config.companyName}: I could not find a booking for this number. Please call us and we will help.`,
+          purpose: "caller_callback",
+        });
+        res.json({ accepted: true, reschedulePrompt: true, moved: false });
+        return;
+      }
+      const requestedDateYmd = extractRequestedDateYmd(body, nowProvider());
+      const preference = extractTimeOfDayPreference(body);
+      if (!requestedDateYmd && !preference) {
+        await runtime.sms.sendSms({
+          to: from,
+          body: `${runtime.config.companyName}: Reply RESCHEDULE with the new day and time, for example RESCHEDULE Tuesday 10am.`,
+          purpose: "caller_callback",
+        });
+        res.json({ accepted: true, reschedulePrompt: true, moved: false });
+        return;
+      }
+      const duration = Math.max(
+        15,
+        Math.round((Date.parse(booking.endIso) - Date.parse(booking.startIso)) / 60_000) ||
+          runtime.config.calendar.defaultSlotMinutes
+      );
+      const targetDate = requestedDateYmd ?? booking.startIso.slice(0, 10);
+      const slots = await runtime.calendar.listAvailableSlots(targetDate, duration, booking.staffName);
+      const chosen = pickMatchingSlot(slots, preference) ?? slots[0];
+      if (!chosen) {
+        await runtime.sms.sendSms({
+          to: from,
+          body: `${runtime.config.companyName}: That time is not free. Reply RESCHEDULE with another day and time.`,
+          purpose: "caller_callback",
+        });
+        res.json({ accepted: true, moved: false, reason: "unavailable" });
+        return;
+      }
+      let movedStart = chosen.startIso;
+      let movedEnd = chosen.endIso;
+      const moved = await runtime.calendar.rescheduleBooking(booking.bookingId, chosen.startIso, duration);
+      if (moved.ok) {
+        movedStart = moved.booking.startIso;
+        movedEnd = moved.booking.endIso;
+      }
+      store.upsertBooking({
+        ...booking,
+        startIso: movedStart,
+        endIso: movedEnd,
+        status: "rescheduled",
+      });
+      const call = store.listCalls().find((c) => c.bookingId === booking.bookingId);
+      if (call) {
+        call.bookingStartIso = movedStart;
+        call.bookingEndIso = movedEnd;
+        call.reminderSent = false;
+        store.upsertCall(call);
+        await dispatchJobWebhook({
+          config: runtime.config,
+          record: call,
+          event: "reschedule",
+          dryRun: process.env.DRY_RUN !== "false",
+          onDryRun: (summary, payload) =>
+            store.logIntegration({ clientId: runtime.clientId, kind: "webhook", summary, payload }),
+        });
+      }
       await runtime.sms.sendSms({
         to: from,
-        body: `${runtime.config.companyName}: Reply with the new day and time you prefer, or call us and we will move the booking.`,
-        purpose: "caller_callback",
+        body: `${runtime.config.companyName}: Your booking has been moved to ${chosen.label}. Reply CANCEL if you need to cancel.`,
+        purpose: "caller_confirmation",
       });
-      res.json({ accepted: true, reschedulePrompt: true });
+      res.json({ accepted: true, moved: true, bookingId: booking.bookingId, startIso: movedStart });
       return;
     }
     const result = modeManager.handleSmsOverrideCommand(
@@ -1229,6 +1299,15 @@ export function createReceptionistServer(
         services: p.services,
       })),
       webhooks: webhookUrls(origin),
+      goLive: store.listClients().map((client) => ({
+        clientId: client.id,
+        steps: buildGoLiveChecklist({
+          client,
+          calls: store.listCalls(),
+          calendarConnected: Boolean(store.getCalendarConnection(client.id)),
+        }),
+        forwarding: buildForwardingGuide(client.twilioNumber || sharedDemoNumber, client.config.overflowRingSeconds || 20),
+      })),
       calendar: store.listClients().map((client) => ({
         clientId: client.id,
         connected: Boolean(store.getCalendarConnection(client.id)),
@@ -1479,26 +1558,112 @@ export function createReceptionistServer(
     res.json({ ok: true, dryRun: sent.dryRun, channel: sent.channel ?? "sms" });
   });
 
+  const runReminders = () =>
+    runDueReminders({
+      store,
+      nowMs: nowProvider().getTime(),
+      runtimeForCall: (callSid) => runtimeFromCallSid(callSid),
+    });
+
   app.post("/api/reminders/run", async (_req, res) => {
-    const now = nowProvider().getTime();
-    let sentCount = 0;
-    for (const call of store.listCalls()) {
-      if (!call.booked || call.reminderSent || !call.bookingStartIso) continue;
-      const runtime = runtimeFromCallSid(call.callSid);
-      const hours = clientExtras(runtime.config).reminderHoursBefore ?? 24;
-      const start = Date.parse(call.bookingStartIso);
-      if (Number.isNaN(start) || start - now > hours * 3600_000 || start < now) continue;
-      const sent = await runtime.sms.sendSms({
-        to: call.callerPhone,
-        body: `${runtime.config.companyName}: Reminder — your ${call.serviceRequested ?? "appointment"} is booked for ${call.bookingStartIso.slice(0, 16).replace("T", " ")}. Reply CANCEL to cancel.`,
-        purpose: "caller_confirmation",
-      });
-      call.reminderSent = true;
-      call.smsSentIds = [...(call.smsSentIds ?? []), sent.id];
-      store.upsertCall(call);
-      sentCount += 1;
+    res.json({ ok: true, ...(await runReminders()) });
+  });
+
+  app.get("/api/clients/:id/golive", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
     }
-    res.json({ ok: true, sentCount });
+    const number = client.twilioNumber || sharedDemoNumber;
+    const steps = buildGoLiveChecklist({
+      client,
+      calls: store.listCalls(),
+      calendarConnected: Boolean(store.getCalendarConnection(client.id)),
+    });
+    res.json({
+      clientId: client.id,
+      steps,
+      forwarding: buildForwardingGuide(number, client.config.overflowRingSeconds || 20),
+    });
+  });
+
+  app.post("/api/clients/:id/golive/forwarding", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const body = clientBody(req);
+    client.goLive = {
+      ...(client.goLive ?? {}),
+      forwardingConfirmed: body.confirmed !== false && body.confirmed !== "false",
+    };
+    client.updatedAt = nowProvider().toISOString();
+    store.upsertClient(client);
+    res.json({ client, steps: buildGoLiveChecklist({ client, calls: store.listCalls() }) });
+  });
+
+  app.post("/api/clients/:id/send-setup-link", async (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const token = client.goLive?.setupToken || crypto.randomBytes(12).toString("hex");
+    const origin = requestOrigin(req, config.publicBaseUrl);
+    const setupUrl = `${origin}/setup/${token}`;
+    client.goLive = {
+      ...(client.goLive ?? {}),
+      setupToken: token,
+      setupLinkSentAt: nowProvider().toISOString(),
+    };
+    store.upsertClient(client);
+    const runtime = runtimeForClient(client);
+    const sms = await runtime.sms.sendSms({
+      to: client.config.ownerMobile,
+      body: `${client.config.companyName}: Your go-live steps are here: ${setupUrl}`,
+      purpose: "setup_link",
+    });
+    const email = client.config.extras?.ownerEmail;
+    let emailDryRun = true;
+    if (email) {
+      store.logIntegration({
+        clientId: client.id,
+        kind: "email",
+        summary: `Would email setup link to ${email}`,
+        payload: { to: email, setupUrl },
+      });
+    }
+    res.json({
+      ok: true,
+      setupUrl,
+      smsDryRun: sms.dryRun,
+      emailDryRun,
+      emailed: Boolean(email),
+    });
+  });
+
+  app.get("/setup/:token", (req, res) => {
+    const token = String(req.params.token ?? "");
+    const client = store.listClients().find((row) => row.goLive?.setupToken === token);
+    if (!client) {
+      res.status(404).type("text/html").send("<p>That setup link is not valid.</p>");
+      return;
+    }
+    const number = client.twilioNumber || sharedDemoNumber;
+    const steps = buildGoLiveChecklist({
+      client,
+      calls: store.listCalls(),
+      calendarConnected: Boolean(store.getCalendarConnection(client.id)),
+    });
+    const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(client.config.companyName)} setup</title>
+      <style>body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f5f7fa;color:#1a202c} .golive-card{background:#fff;border-radius:12px;padding:16px} .golive-list{padding-left:18px} .forward-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;border-top:1px solid #e2e8f0;padding:12px 0} .btn{display:inline-block;padding:12px 14px;border-radius:8px;background:#edf2f7;text-decoration:none;color:#1a202c;font-weight:600;border:0} .btn-primary{background:#2b6cb0;color:#fff} .btn-copy{background:#2c5282;color:#fff} code{font-size:16px} @media(max-width:720px){body{padding:12px} .btn{width:100%;text-align:center;box-sizing:border-box}}</style></head><body>
+      <h1>${escHtml(client.config.companyName)}</h1>
+      ${renderGoLiveHtml({ client, steps, guide: buildForwardingGuide(number, client.config.overflowRingSeconds || 20) })}
+      <script>document.body.addEventListener("click", async (e) => { const btn = e.target.closest("[data-copy]"); if (!btn) return; try { await navigator.clipboard.writeText(btn.dataset.copy); btn.textContent = "Copied"; } catch { prompt("Copy this code", btn.dataset.copy); } });</script>
+      </body></html>`;
+    res.type("text/html").send(html);
   });
 
   const oauthStart = (provider: "google" | "outlook") => (req: Request, res: Response) => {
@@ -1662,6 +1827,7 @@ export function createReceptionistServer(
     modeManager,
     orchestrator,
     transferService,
+    runReminders,
   };
 }
 

@@ -2,6 +2,7 @@ import type { CallRecord, ClientProfile, ResolvedConfig, SpendStatus } from "../
 import { TRADE_PRESETS } from "../clients/presets.js";
 import type { ClientRoiReport } from "./roi.js";
 import { isSpamCall } from "../triage/spamGuard.js";
+import { buildForwardingGuide, buildGoLiveChecklist, renderGoLiveHtml } from "./goLive.js";
 
 function esc(value: unknown): string {
   return String(value ?? "")
@@ -178,6 +179,12 @@ export function renderDashboardHtml(params: {
             const numberLabel = client.twilioNumber
               ? esc(client.twilioNumber)
               : "Using Demo Number";
+            const goLiveNumber = client.twilioNumber || "07427135413";
+            const goLiveHtml = renderGoLiveHtml({
+              client,
+              steps: buildGoLiveChecklist({ client, calls }),
+              guide: buildForwardingGuide(goLiveNumber.startsWith("+") ? goLiveNumber : `+44${goLiveNumber.replace(/\D/g, "").replace(/^0/, "")}`),
+            });
             return `<article class="client-card" data-client-id="${esc(client.id)}">
         <div class="client-card-top">
           <div>
@@ -212,6 +219,11 @@ export function renderDashboardHtml(params: {
           <button type="button" class="btn btn-copy" data-copy="${esc(webhooks.voiceStatus)}">Copy Voice Status</button>
           <button type="button" class="btn btn-copy" data-copy="${esc(webhooks.smsIncoming)}">Copy SMS Incoming</button>
         </div>
+        ${goLiveHtml}
+        <div class="btn-row">
+          <button type="button" class="btn" data-action="confirm-forwarding" data-id="${esc(client.id)}">Mark forwarding done</button>
+          <button type="button" class="btn btn-primary" data-action="send-setup" data-id="${esc(client.id)}">Send setup link to client</button>
+        </div>
       </article>`;
           })
           .join("");
@@ -227,6 +239,11 @@ export function renderDashboardHtml(params: {
     webhooks,
     presets: TRADE_PRESETS,
     demoNumberDisplay,
+    goLive: clients.map((client) => ({
+      clientId: client.id,
+      steps: buildGoLiveChecklist({ client, calls }),
+      forwarding: buildForwardingGuide(client.twilioNumber || "+447427135413"),
+    })),
   }).replace(/</g, "\\u003c");
 
   return `<!doctype html>
@@ -278,6 +295,12 @@ export function renderDashboardHtml(params: {
     .preset-btn.active { background: #2b6cb0; color: #fff; }
     .client-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
     .client-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px; background: #fff; }
+    .golive-card { margin-top: 12px; padding-top: 8px; border-top: 1px solid #e2e8f0; }
+    .golive-list { padding-left: 18px; }
+    .golive-step { margin: 8px 0; }
+    .golive-step.done strong { color: #276749; }
+    .forward-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding: 10px 0; border-top: 1px solid #edf2f7; }
+    .forward-row code { font-size: 16px; word-break: break-all; }
     .client-card-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
     input[type="text"], textarea, select { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 8px; font-size: 15px; }
@@ -289,6 +312,9 @@ export function renderDashboardHtml(params: {
     #formStatus, #pageStatus { margin-top: 10px; font-weight: 600; }
     @media (max-width: 720px) {
       .service-row { grid-template-columns: 1fr; }
+      .btn, .preset-btn, .tab-btn { min-height: 44px; }
+      .forward-row .btn { width: 100%; text-align: center; }
+      body { padding: 12px; }
     }
   </style>
 </head>
@@ -533,6 +559,10 @@ export function renderDashboardHtml(params: {
         <textarea id="customScript" rows="3" placeholder="Always ask whether they are a new or returning customer."></textarea>
         <label for="qualificationQuestions">Lead qualification questions (one per line)</label>
         <textarea id="qualificationQuestions" rows="3"></textarea>
+        <label for="staffDiaries">Staff diaries (one per line: Name | calendar id | phone)</label>
+        <textarea id="staffDiaries" rows="3" placeholder="Sarah | primary | 07700 900111"></textarea>
+        <label for="ownerEmail">Owner email for the setup link (optional)</label>
+        <input id="ownerEmail" type="text" placeholder="owner@example.co.uk" />
         <div class="btn-row" id="calendarConnectRow">
           <a class="btn" id="connectGoogleBtn" href="#">Connect Google Calendar</a>
           <a class="btn" id="connectOutlookBtn" href="#">Connect Outlook</a>
@@ -618,6 +648,7 @@ export function renderDashboardHtml(params: {
       activeDemoClientId: boot.activeDemoClientId || null,
       webhooks: boot.webhooks || {},
       presets: boot.presets || [],
+      goLive: boot.goLive || [],
     };
 
     function authHeaders(extra) {
@@ -693,6 +724,8 @@ export function renderDashboardHtml(params: {
           '<p class="muted">Hours: ' + escapeHtml((client.config.businessHours && client.config.businessHours.start) || "") + "–" + escapeHtml((client.config.businessHours && client.config.businessHours.end) || "") + "</p>" +
           '<div class="btn-row">' +
           '<button type="button" class="btn" data-action="edit" data-id="' + escapeHtml(client.id) + '">Edit</button>' +
+          '<button type="button" class="btn" data-action="confirm-forwarding" data-id="' + escapeHtml(client.id) + '">Mark forwarding done</button>' +
+          '<button type="button" class="btn btn-primary" data-action="send-setup" data-id="' + escapeHtml(client.id) + '">Send setup link to client</button>' +
           (client.isDefault ? "" : '<button type="button" class="btn btn-danger" data-action="delete" data-id="' + escapeHtml(client.id) + '">Delete</button>') +
           (live ? "" : '<button type="button" class="btn btn-live" data-action="set-demo" data-id="' + escapeHtml(client.id) + '">Test Live on Demo Number</button>') +
           (client.productTier === "text_back" ? '<button type="button" class="btn btn-primary" data-action="upgrade" data-id="' + escapeHtml(client.id) + '">Upgrade to AI Receptionist</button>' : "") +
@@ -701,8 +734,22 @@ export function renderDashboardHtml(params: {
           '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.voiceIncoming || "") + '">Copy Voice Incoming</button>' +
           '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.voiceStatus || "") + '">Copy Voice Status</button>' +
           '<button type="button" class="btn btn-copy" data-copy="' + escapeHtml(state.webhooks.smsIncoming || "") + '">Copy SMS Incoming</button>' +
-          "</div></article>";
+          "</div>" + goLiveBlock(client) + "</article>";
       }).join("");
+    }
+
+    function goLiveBlock(client) {
+      const info = (state.goLive || []).find((row) => row.clientId === client.id);
+      if (!info) return "";
+      const steps = (info.steps || []).map((step) => "<li>" + (step.done ? "✓ " : "○ ") + escapeHtml(step.label) + "<br><span class=\\"muted\\">" + escapeHtml(step.detail) + "</span></li>").join("");
+      const fwd = info.forwarding || {};
+      const tap = (code, label) => code ? '<div class="forward-row"><div><strong>' + escapeHtml(label) + '</strong><br><code>' + escapeHtml(code) + '</code></div><div class="btn-row"><a class="btn btn-primary" href="tel:' + encodeURIComponent(code) + '">Tap to dial</a><button type="button" class="btn btn-copy" data-copy="' + escapeHtml(code) + '">Copy</button></div></div>' : "";
+      return '<section class="golive-card"><h3>Go live checklist</h3><ol class="golive-list">' + steps + "</ol><h4>UK call forwarding</h4><p>The Twilio number is already filled in: <strong>" + escapeHtml(fwd.displayNumber || "") + "</strong>.</p>" +
+        tap(fwd.noAnswerCode, "Forward when there is no answer") +
+        tap(fwd.busyCode, "Forward when the line is busy") +
+        tap(fwd.unreachableCode, "Forward when the phone is unreachable") +
+        tap(fwd.cancelCode, "Cancel all forwarding") +
+        '<p class="muted">' + escapeHtml(fwd.landlineNote || "") + "</p></section>";
     }
 
     function escapeHtml(value) {
@@ -801,6 +848,8 @@ export function renderDashboardHtml(params: {
       document.getElementById("faqKnowledge").value = extras.faqKnowledge || "";
       document.getElementById("customScript").value = extras.customScript || "";
       document.getElementById("qualificationQuestions").value = (extras.qualificationQuestions || []).join("\\n");
+      document.getElementById("staffDiaries").value = (extras.staffDiaries || []).map((row) => [row.name, row.calendarId || "", row.transferNumber || ""].join(" | ")).join("\\n");
+      document.getElementById("ownerEmail").value = extras.ownerEmail || "";
       document.getElementById("connectGoogleBtn").setAttribute("href", client ? "/oauth/google/start?clientId=" + encodeURIComponent(client.id) + (token ? "&token=" + encodeURIComponent(token) : "") : "#");
       document.getElementById("connectOutlookBtn").setAttribute("href", client ? "/oauth/microsoft/start?clientId=" + encodeURIComponent(client.id) + (token ? "&token=" + encodeURIComponent(token) : "") : "#");
       const blocked = client && Array.isArray(client.spamBlocklist) ? client.spamBlocklist : [];
@@ -832,6 +881,7 @@ export function renderDashboardHtml(params: {
       state.clients = json.clients || [];
       state.activeDemoClientId = json.activeDemoClientId || null;
       state.webhooks = json.webhooks || state.webhooks;
+      state.goLive = json.goLive || [];
       renderClients();
     }
 
@@ -912,6 +962,8 @@ export function renderDashboardHtml(params: {
         jobWebhookEnabled: document.getElementById("jobWebhookEnabled").checked,
         customScript: document.getElementById("customScript").value,
         qualificationQuestions: document.getElementById("qualificationQuestions").value,
+        staffDiaries: document.getElementById("staffDiaries").value,
+        ownerEmail: document.getElementById("ownerEmail").value,
         transferNumber: document.getElementById("transferNumber").value,
         voicemailEnabled: document.getElementById("voicemailEnabled").checked,
         ringFirstEnabled: document.getElementById("ringFirstEnabled").checked,
@@ -992,6 +1044,34 @@ export function renderDashboardHtml(params: {
       }
       const id = btn.dataset.id;
       if (!action || !id) return;
+      if (action === "confirm-forwarding") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/golive/forwarding", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ confirmed: true }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not save that step.", true);
+          return;
+        }
+        await refreshClients();
+        setStatus("pageStatus", "Forwarding marked as done.");
+        return;
+      }
+      if (action === "send-setup") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/send-setup-link", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not send the setup link.", true);
+          return;
+        }
+        setStatus("pageStatus", "Setup link " + (json.smsDryRun ? "logged in dry-run" : "sent") + ": " + json.setupUrl);
+        return;
+      }
       if (action === "edit") {
         const client = state.clients.find((c) => c.id === id);
         if (client) openForm(client);

@@ -68,7 +68,9 @@ Every extra is optional on the client edit form. Until you add the matching acco
 - Deposit / payment link text, review-request button, callback queue
 - Job webhook for Zapier, plus ServiceM8, Jobber and Powered Now in dry-run
 - Searchable call log with transcripts, recording play links, and CSV export
-- Cancel a booking by texting CANCEL
+- Cancel a booking by texting CANCEL, or move it with RESCHEDULE Tuesday 10am
+- Staff diaries, entered one person per line on the client form
+- A Go live checklist on each client card, with tap-to-dial UK forwarding codes and a setup link you can text to the owner
 
 Zapier: turn on the job webhook, paste your Catch Hook URL, and map the JSON fields (`event`, `callerName`, `callerPhone`, `serviceRequested`, `bookingId`, `booked`).
 

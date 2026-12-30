@@ -257,6 +257,7 @@ export interface BookingRecord {
   status: "confirmed" | "rescheduled" | "cancelled";
   /** Remote Google / Outlook event id when a live calendar write succeeded. */
   externalEventId?: string;
+  staffName?: string;
 }
 
 export type SupportedLanguageCode =
@@ -295,6 +296,7 @@ export interface ClientExtras {
   reminderHoursBefore?: number;
   reviewUrl?: string;
   staffDiaries?: Array<{ name: string; calendarId?: string; transferNumber?: string }>;
+  ownerEmail?: string;
   /** Ring the business first: dial the owner/staff phone before the AI answers. Off by default. */
   ringFirstEnabled?: boolean;
   /** Phone rung first (defaults to the transfer number, then the owner mobile). */
@@ -376,6 +378,11 @@ export interface ClientProfile {
   spamBlocklist?: string[];
   /** When false, skip blocklist and sales/robocall filtering. Defaults to true. */
   spamGuardEnabled?: boolean;
+  goLive?: {
+    forwardingConfirmed?: boolean;
+    setupLinkSentAt?: string;
+    setupToken?: string;
+  };
   /** Monthly receptionist fee used in the ROI card. Defaults to £149. */
   monthlyFeeGbp?: number;
   /** Fallback average job value when services have no prices. Defaults to £180. */
@@ -454,7 +461,9 @@ export interface SmsLogEntry {
     | "override_reply"
     | "payment_link"
     | "review_request"
-    | "missed_call_text_back";
+    | "missed_call_text_back"
+    | "setup_link"
+    | "appointment_reminder";
   sentAt: string;
   dryRun: boolean;
   suppressedByRepeatGuard?: boolean;

@@ -15,6 +15,7 @@ import {
   parseLanguageList,
 } from "./extras.js";
 import type { ClientExtras } from "../types/index.js";
+import { parseStaffDiaries } from "./staffDiaries.js";
 
 export interface SimpleServiceInput {
   name?: unknown;
@@ -67,6 +68,7 @@ export interface SimpleClientInput {
   voicemailEnabled?: unknown;
   reminderHoursBefore?: unknown;
   staffDiaries?: unknown;
+  ownerEmail?: unknown;
   ringFirstEnabled?: unknown;
   ringFirstNumber?: unknown;
   ringFirstSeconds?: unknown;
@@ -496,7 +498,8 @@ function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): Clien
       normaliseUkPhoneToE164(asTrimmed(input.onCallNumber)) ?? existing?.onCallNumber,
     voicemailEnabled: asBool(input.voicemailEnabled, existing?.voicemailEnabled === true),
     reminderHoursBefore: Number(input.reminderHoursBefore ?? existing?.reminderHoursBefore ?? 24) || 24,
-    staffDiaries: existing?.staffDiaries,
+    staffDiaries: parseStaffDiaries(input.staffDiaries, existing?.staffDiaries),
+    ownerEmail: asTrimmed(input.ownerEmail) || existing?.ownerEmail,
     ringFirstEnabled: asBool(input.ringFirstEnabled, existing?.ringFirstEnabled === true),
     ringFirstNumber:
       normaliseUkPhoneToE164(asTrimmed(input.ringFirstNumber)) ??

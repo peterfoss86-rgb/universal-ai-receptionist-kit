@@ -16,11 +16,12 @@ export interface BookSlotInput {
   startIso: string;
   durationMinutes: number;
   notes?: string;
+  staffName?: string;
 }
 
 export interface CalendarAdapter {
   readonly provider: "google" | "outlook" | "mock";
-  listAvailableSlots(dateYmd: string, durationMinutes: number): Promise<SlotCandidate[]>;
+  listAvailableSlots(dateYmd: string, durationMinutes: number, staffName?: string): Promise<SlotCandidate[]>;
   bookSlot(input: BookSlotInput): Promise<{ ok: true; booking: BookingRecord } | { ok: false; error: string }>;
   rescheduleBooking(
     bookingId: string,

@@ -2,6 +2,8 @@ import { ConversationOrchestrator } from "../ai/orchestrator.js";
 import type { ClaudeConversationClient } from "../ai/claudeClient.js";
 import type { ReceptionistStore } from "../dashboard/store.js";
 import { createCalendarAdapter, type CalendarAdapter } from "../integrations/calendar.js";
+import { StaffDiaryCalendarAdapter } from "../integrations/staffCalendar.js";
+import { staffDiariesFromExtras } from "./staffDiaries.js";
 import { resolveCalendarAccessToken } from "../integrations/calendarAuth.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
 import { SmsService } from "../integrations/sms.js";
@@ -54,21 +56,25 @@ export function buildClientRuntime(params: {
         },
       }
     : config;
+  const calendarOpts = {
+    dryRun: params.dryRun,
+    clientId: params.client.id,
+    getAccessToken: () =>
+      resolveCalendarAccessToken({ store: params.store, clientId: params.client.id }),
+    onDryRun: (summary: string, payload?: Record<string, unknown>) =>
+      params.store.logIntegration({
+        clientId: params.client.id,
+        kind: "calendar",
+        summary,
+        payload,
+      }),
+  };
+  const staff = staffDiariesFromExtras(calendarConfig.extras);
   const calendar =
     params.calendar ??
-    createCalendarAdapter(calendarConfig, {
-      dryRun: params.dryRun,
-      clientId: params.client.id,
-      getAccessToken: () =>
-        resolveCalendarAccessToken({ store: params.store, clientId: params.client.id }),
-      onDryRun: (summary, payload) =>
-        params.store.logIntegration({
-          clientId: params.client.id,
-          kind: "calendar",
-          summary,
-          payload,
-        }),
-    });
+    (staff.length > 0
+      ? new StaffDiaryCalendarAdapter(calendarConfig, staff, calendarOpts)
+      : createCalendarAdapter(calendarConfig, calendarOpts));
   const secrets = params.store.getClientSecrets(params.client.id);
   const fsm =
     params.fsm ??
