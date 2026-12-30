@@ -501,6 +501,10 @@ export function isInCallChangeOfMind(utterance: string): boolean {
   );
 }
 
+function wantsBookingHint(utterance: string): boolean {
+  return /\b(?:book|slot|appointment|tomorrow|schedule|yes\s+please|go\s+ahead|confirm)\b/i.test(utterance);
+}
+
 export function isExplicitCallbackRequest(utterance: string): boolean {
   return /\b(?:call\s*(?:me\s*)?back|callback|have\s+\w+\s+call)\b/i.test(utterance);
 }
@@ -894,6 +898,9 @@ export class ConversationOrchestrator {
   private canUpdateCallerName(session: CallSession, utterance: string): boolean {
     if (!session.record.callerName) return true;
     if (isExplicitNameCorrection(utterance)) return true;
+    if (!session.nameConfirmed && session.lastAskedField === "callerName") {
+      return /\b(?:no|nope|wrong)\b/i.test(utterance);
+    }
     return session.lastAskedField === "callerName" && !session.record.bookingId;
   }
 
@@ -1516,15 +1523,42 @@ export class ConversationOrchestrator {
       !looksLikePostcodeFragment(utterance)
         ? this.extractName(utterance, "callerName")
         : undefined);
+    const answeringNameConfirm =
+      Boolean(session.record.callerName) &&
+      !session.nameConfirmed &&
+      session.lastAskedField === "callerName";
     if (maybeName && this.canUpdateCallerName(session, utterance)) {
       session.record.callerName = maybeName;
       session.record.extractedFields.callerName = maybeName;
-      session.nameConfirmed = false;
+      session.nameConfirmed = /\b(?:my\s+name\s+is|name's|this\s+is|call\s+me)\b/i.test(utterance);
+    }
+    if (answeringNameConfirm && session.record.callerName && !session.nameConfirmed) {
+      const denied = /\b(?:no|nope|wrong|not me)\b/i.test(utterance) && !isShortAffirmative(utterance);
+      if (denied) {
+        session.record.callerName = undefined;
+        delete session.record.extractedFields.callerName;
+      } else {
+        session.nameConfirmed = true;
+      }
     }
     if (session.record.callerName && looksLikePostcodeFragment(session.record.callerName)) {
       session.record.callerName = undefined;
       delete session.record.extractedFields.callerName;
       session.nameConfirmed = false;
+    }
+
+    if (maybeName && session.record.callerName && !session.nameConfirmed && !wantsBookingHint(utterance)) {
+      session.lastAskedField = "callerName";
+      const spokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
     }
 
     const maybeAddress = this.extractAddress(utterance);
@@ -1833,6 +1867,15 @@ export class ConversationOrchestrator {
         } else if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked && !session.record.callerName) {
           session.lastAskedField = "callerName";
           claudeSpokenText = "Before I book that in, could I take your name please?";
+        } else if (
+          claudeResult.readyToBook &&
+          hasPostcodeIfRequired &&
+          !session.record.booked &&
+          session.record.callerName &&
+          !session.nameConfirmed
+        ) {
+          session.lastAskedField = "callerName";
+          claudeSpokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
         } else if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
           const bookRes = await this.executeBooking(session, {
             matchedService: matchedService ?? this.matchService(session.record.serviceRequested ?? ""),
@@ -2121,6 +2164,26 @@ export class ConversationOrchestrator {
     if (wantsBooking && hasPostcodeIfRequired && !session.record.booked && !session.record.callerName) {
       session.lastAskedField = "callerName";
       const spokenText = "Before I book that in, could I take your name please?";
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
+    if (
+      wantsBooking &&
+      hasPostcodeIfRequired &&
+      !session.record.booked &&
+      session.record.callerName &&
+      !session.nameConfirmed
+    ) {
+      session.lastAskedField = "callerName";
+      const spokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
       const latencyMs = Math.round(performance.now() - t0);
       session.record.transcript.push({
         speaker: "ai",

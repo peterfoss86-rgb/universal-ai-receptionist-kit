@@ -339,7 +339,7 @@ export interface ClientExtras {
   silenceSecondPromptMs?: number;
   /** Total silence in milliseconds before a polite goodbye. Default 30000. */
   silenceHangupMs?: number;
-  /** ConversationRelay speechTimeout in ms (600-5000). Default 4000 so postcode pauses are not cut off. */
+  /** ConversationRelay speechTimeout in ms (600-5000). Default 5000 so pauses while reading a postcode are not treated as the end of the turn. */
   speechTimeoutMs?: number;
   /** How easily background noise barges in: low, medium, or high. Default low. */
   interruptSensitivity?: "low" | "medium" | "high";

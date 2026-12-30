@@ -121,7 +121,10 @@ describe("Professional British receptionist conversation suite", () => {
 
   it("C17 mumbling is tolerated and two unclear turns lead to a human handover", async () => {
     const { frames } = await run("CA_C17", ["mm hmm", "uh", "hmm uh"]);
-    expect(frames.some((f) => f.type === "end" && String(f.handoffData).includes("not_understood"))).toBe(true);
+    const replies = texts(frames);
+    expect(replies.some((t) => /say just that part again|repeat the unclear part/i.test(t))).toBe(true);
+    expect(replies.some((t) => /callback|put you through/i.test(t))).toBe(true);
+    expect(frames.some((f) => f.type === "end")).toBe(false);
   });
 
   it("C18 caller repeating themselves gets a reply each time", async () => {

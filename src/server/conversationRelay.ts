@@ -78,6 +78,8 @@ export function attachConversationRelayWs(params: {
     let session: CallSession | null = null;
     let finalised = false;
     let turnInFlight = false;
+    let spokeThisTurn = false;
+    let unclearRepeats = 0;
     let playbackFallback: ReturnType<typeof setTimeout> | undefined;
     let watch: SilenceWatch | null = null;
     let testSilenceSteps = 0;
@@ -127,6 +129,10 @@ export function attachConversationRelayWs(params: {
     };
 
     const speak = (token: string, extra: Record<string, unknown> = {}) => {
+      // One spoken reply per caller turn. A second text frame is what made the
+      // receptionist talk over itself on the live calls.
+      if (turnInFlight && spokeThisTurn) return;
+      if (turnInFlight) spokeThisTurn = true;
       safeSend({ type: "text", token, last: true, ...extra });
       noteAgentSpeech(token);
     };
@@ -151,11 +157,11 @@ export function attachConversationRelayWs(params: {
         secondPromptMs: patience.silenceSecondPromptMs,
         hangupMs: patience.silenceHangupMs,
         onFirstPrompt: () => {
-          if (!session || finalised || watch?.snapshot().callerSpeaking) return;
+          if (!session || finalised || turnInFlight || watch?.snapshot().callerSpeaking) return;
           speak("Sorry, are you still there?");
         },
         onSecondPrompt: () => {
-          if (!session || finalised || watch?.snapshot().callerSpeaking) return;
+          if (!session || finalised || turnInFlight || watch?.snapshot().callerSpeaking) return;
           speak("I'm still here whenever you're ready.");
         },
         onHangup: () => {
@@ -307,6 +313,7 @@ export function attachConversationRelayWs(params: {
       if (msg.type === "prompt" && msg.voicePrompt) {
         if (turnInFlight) return;
         turnInFlight = true;
+        spokeThisTurn = false;
         try {
           if (!session) {
             applyRuntime(msg);
@@ -320,6 +327,19 @@ export function attachConversationRelayWs(params: {
               companyName: runtime.companyName ?? runtime.config.companyName,
             });
           }
+
+          if (isUnintelligibleUtterance(msg.voicePrompt)) {
+            unclearRepeats += 1;
+            const reply =
+              unclearRepeats === 1
+                ? "Sorry, I didn't catch that last bit. Could you say just that part again?"
+                : unclearRepeats === 2
+                  ? "I missed a little of that. Could you repeat the unclear part for me?"
+                  : "I'm still having trouble hearing that. I can arrange a callback, or put you through to someone if you prefer.";
+            speak(reply);
+            return;
+          }
+          unclearRepeats = 0;
 
           const outcome = await runtime.orchestrator.handleCallerTurn(session, msg.voicePrompt);
           if (typeof outcome.latencyMs === "number") {
@@ -358,8 +378,28 @@ export function attachConversationRelayWs(params: {
             }
           }
 
+          let spokenReply = outcome.spokenText;
+          if (outcome.triggerWarmTransfer && runtime.transferService && !session.handoverAttempted && !handoverReason) {
+            const summary =
+              (typeof outcome.handoffData?.summary === "string" && outcome.handoffData.summary) ||
+              session.record.extractedFields.issue ||
+              session.record.serviceRequested ||
+              "Urgent enquiry";
+            const transferRes = await runtime.transferService.initiateWarmTransfer({
+              callSid: session.callSid,
+              callerPhone: session.callerPhone,
+              callerName: session.record.callerName,
+              postcode: session.record.postcode,
+              summary,
+            });
+            session.record.warmTransferStatus = transferRes.status;
+            if (!transferRes.ok || transferRes.dryRun) {
+              spokenReply = `${spokenReply} I couldn't reach ${runtime.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`;
+            }
+          }
+
           if (!handoverReason) {
-            speak(outcome.spokenText, language && language !== "en-GB" ? { lang: language } : {});
+            speak(spokenReply, language && language !== "en-GB" ? { lang: language } : {});
           }
 
           if (handoverReason) {
@@ -393,28 +433,7 @@ export function attachConversationRelayWs(params: {
             return;
           }
 
-          if (outcome.triggerWarmTransfer && runtime.transferService && !session.handoverAttempted) {
-            const summary =
-              (typeof outcome.handoffData?.summary === "string" && outcome.handoffData.summary) ||
-              session.record.extractedFields.issue ||
-              session.record.serviceRequested ||
-              "Urgent enquiry";
-            const transferRes = await runtime.transferService.initiateWarmTransfer({
-              callSid: session.callSid,
-              callerPhone: session.callerPhone,
-              callerName: session.record.callerName,
-              postcode: session.record.postcode,
-              summary,
-            });
-            session.record.warmTransferStatus = transferRes.status;
-            if (!transferRes.ok || transferRes.dryRun) {
-              speak(
-                `I couldn't reach ${runtime.config.ownerName} straight away, so I've flagged this as a priority callback and they'll ring you back shortly.`
-              );
-            }
-          }
-
-          if (outcome.endCall) {
+          if (outcome.endCall && !isUnintelligibleUtterance(utteranceText)) {
             if (!finalised) {
               finalised = true;
               recordEnd("caller_said_goodbye", "app");

@@ -51,7 +51,7 @@ export function conversationPatience(config: CompanyConfig | ResolvedConfig): Co
     silencePromptMs: clamp(extras.silencePromptMs, 10000, 4000, 20000),
     silenceSecondPromptMs: clamp(extras.silenceSecondPromptMs, 8000, 4000, 15000),
     silenceHangupMs: clamp(extras.silenceHangupMs, 30000, 20000, 60000),
-    speechTimeoutMs: clamp(extras.speechTimeoutMs, 4000, 600, 5000),
+    speechTimeoutMs: clamp(extras.speechTimeoutMs, 5000, 600, 5000),
     interruptSensitivity:
       sensitivity === "medium" || sensitivity === "high" || sensitivity === "low" ? sensitivity : "low",
     interruptible: "speech",

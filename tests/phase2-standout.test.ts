@@ -76,7 +76,10 @@ describe("Phase 2 — Live-Call Bug Fixes (Bare Name, Filler Rejection, Postcode
       const t4 = await bundle.orchestrator.handleCallerTurn(session, "Peter Foss.");
       expect(session.record.callerName).toBe("Peter Foss");
       expect(t4.spokenText).toContain("Peter Foss");
-      expect(session.lastAskedField).toBe("slot");
+      expect(t4.spokenText.toLowerCase()).toContain("confirm");
+      expect(session.lastAskedField).toBe("callerName");
+      await bundle.orchestrator.handleCallerTurn(session, "Yes.");
+      expect(session.nameConfirmed).toBe(true);
 
       // Turn 5: "It's fine." -> NEVER overwrites or extracts "Fine" as a name
       await bundle.orchestrator.handleCallerTurn(session, "It's fine.");

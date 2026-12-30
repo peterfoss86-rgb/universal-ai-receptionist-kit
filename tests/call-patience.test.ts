@@ -111,6 +111,7 @@ describe("ConversationRelay playback events", () => {
     expect(twiml).toContain('events="speaker-events tokens-played"');
     expect(twiml).toContain('partialPrompts="true"');
     expect(twiml).toContain('interruptSensitivity="low"');
+    expect(twiml).toContain('speechTimeout="5000"');
     expect(twiml).toContain("HVAC ResponseOps");
 
     const bundle = createReceptionistServer(config, { dryRun: true });
@@ -183,6 +184,29 @@ describe("call ending", () => {
     expect(greeting.toLowerCase().indexOf(config.companyName.toLowerCase())).toBeLessThan(
       greeting.toLowerCase().indexOf("peter")
     );
+  });
+
+  it("asks for and confirms the caller name before booking", async () => {
+    const config = loadConfigFromDisk(configPath);
+    const bundle = createReceptionistServer(config, { dryRun: true });
+    try {
+      const session = bundle.orchestrator.createSession({
+        callSid: "CA_NAME_CONFIRM",
+        callerPhone: "+447700900113",
+        operatingMode: "direct_ai_override",
+      });
+      session.record.callerName = "Peter Foss";
+      session.record.postcode = "TQ1 4AE";
+      session.nameConfirmed = false;
+      const ask = await bundle.orchestrator.handleCallerTurn(session, "Yes please, go ahead and book it.");
+      expect(session.record.booked).toBe(false);
+      expect(ask.spokenText).toMatch(/is your name Peter Foss/i);
+      const confirmed = await bundle.orchestrator.handleCallerTurn(session, "Yes, Peter Foss.");
+      expect(session.nameConfirmed).toBe(true);
+      expect(confirmed.endCall).toBe(false);
+    } finally {
+      await new Promise<void>((resolve) => bundle.httpServer.close(() => resolve()));
+    }
   });
 
   it("does not store a postcode fragment as the caller name", async () => {
