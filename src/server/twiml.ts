@@ -1,6 +1,10 @@
 import { renderTemplate } from "../config/loader.js";
 import { timeOfDayGreeting } from "../clients/timeOfDay.js";
-import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber, ringFirstTarget, ringToneFor } from "../clients/extras.js";
+import { clientExtras, conversationPatience, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber, ringFirstTarget, ringToneFor } from "../clients/extras.js";
+
+function conversationSpeechSettings(config: ResolvedConfig) {
+  return conversationPatience(config);
+}
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
 
 function escapeXml(str: string): string {
@@ -16,16 +20,17 @@ function escapeXml(str: string): string {
  * Builds the upfront greeting with UK GDPR + AI + recording disclosure.
  * Kept short (~18-22 words) so it completes in under 6 seconds.
  */
-function personaliseGreeting(greeting: string, callerName: string): string {
+function personaliseGreeting(greeting: string, callerName: string, companyName: string): string {
   const name = callerName.trim();
   if (!name) return greeting;
   if (new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(greeting)) {
     return greeting;
   }
-  if (/^(hi|hello|hey)\b/i.test(greeting)) {
-    return greeting.replace(/^(hi|hello|hey)\b[,!]?\s*/i, `Hi ${name}, `);
-  }
-  return `Hi ${name}, ${greeting}`;
+  const company = companyName.trim();
+  const opening = company && !greeting.toLowerCase().includes(company.toLowerCase())
+    ? `${company}. ${greeting}`
+    : greeting;
+  return `${opening} Hi ${name}, good to hear from you again.`;
 }
 
 export function buildGreetingText(
@@ -38,7 +43,9 @@ export function buildGreetingText(
     ownerName: config.ownerName,
     timeOfDayGreeting: timeOfDayGreeting(now, config.timezone || "Europe/London"),
   });
-  const greeting = returningCallerName ? personaliseGreeting(baseGreeting, returningCallerName) : baseGreeting;
+  const greeting = returningCallerName
+    ? personaliseGreeting(baseGreeting, returningCallerName, config.companyName)
+    : baseGreeting;
   return applyRecordingNotice(config, greeting);
 }
 
@@ -143,7 +150,8 @@ export function buildConversationRelayTwiml(
     config.voice.elevenLabsVoiceId?.trim() ||
     config.voice.voiceId;
 
-  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="true"`;
+  const speech = conversationSpeechSettings(config);
+  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(greeting)}" dtmfDetection="true" interruptible="${speech.interruptible}" interruptSensitivity="${speech.interruptSensitivity}" speechTimeout="${speech.speechTimeoutMs}" partialPrompts="true" reportInputDuringAgentSpeech="speech" events="speaker-events tokens-played" applicationReconnect="true"`
   const relayBlock = opts.clientId
     ? [
         `${relayOpen}>`,
@@ -414,7 +422,8 @@ export function buildHandoverReturnTwiml(
     config.voice.elevenLabsVoiceId?.trim() ||
     config.voice.voiceId;
   const hints = buildConversationRelayHints(config);
-  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(opts.greeting)}" dtmfDetection="true" interruptible="true"`;
+  const speech = conversationSpeechSettings(config);
+  const relayOpen = `    <ConversationRelay url="${escapeXml(opts.wsUrl)}" ttsProvider="${escapeXml(config.voice.ttsProvider)}" voice="${escapeXml(effectiveVoiceId)}" language="${escapeXml(config.voice.language)}" transcriptionProvider="${escapeXml(config.voice.transcriptionProvider)}" speechModel="${escapeXml(config.voice.speechModel)}" hints="${escapeXml(hints)}" welcomeGreeting="${escapeXml(opts.greeting)}" dtmfDetection="true" interruptible="${speech.interruptible}" interruptSensitivity="${speech.interruptSensitivity}" speechTimeout="${speech.speechTimeoutMs}" partialPrompts="true" reportInputDuringAgentSpeech="speech" events="speaker-events tokens-played" applicationReconnect="true"`
   const params = [`      <Parameter name="handoverReturn" value="1" />`];
   if (opts.clientId) params.unshift(`      <Parameter name="clientId" value="${escapeXml(opts.clientId)}" />`);
   return [

@@ -216,8 +216,9 @@ describe("Ring the business first, UK ringtone, smart human handover", () => {
     const texts = frames.filter((f) => f.type === "text").map((f) => String(f.token));
     // Only assert the handover if the rule engine actually said it did not understand twice.
     const misses = texts.filter((t) => /didn't (quite )?catch that/i.test(t)).length;
-    expect(frames.some((f) => f.type === "end" && String(f.handoffData).includes("not_understood"))).toBe(true);
-    expect(rec?.handoverReason).toBe("not_understood");
+    expect(texts.some((t) => /callback|put you through|repeat the unclear part/i.test(t))).toBe(true);
+    expect(frames.some((f) => f.type === "end")).toBe(false);
+    expect(rec?.endReason).toBeUndefined();
   });
 
   it("dials the human with a whispered summary, tries the next number, then returns to the AI with a priority callback", async () => {

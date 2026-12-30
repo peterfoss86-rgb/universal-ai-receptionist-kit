@@ -7,6 +7,7 @@ import {
 import { isSpamCall, shouldBlockCaller } from "../triage/spamGuard.js";
 import { buildOwnerSummarySms } from "../dashboard/ownerSummary.js";
 import { checkPostcodeServiceArea, normaliseUkPostcode } from "../routing/postcodeRouter.js";
+import { looksLikePostcodeFragment, parsePostcodeAttempt, speakUkPostcode } from "../routing/postcodeSpeech.js";
 import {
   createDefaultClaudeClient,
   type ClaudeConversationClient,
@@ -58,6 +59,11 @@ export interface CallSession {
   /** Consecutive turns the AI could not understand the caller. */
   notUnderstoodCount?: number;
   handoverAttempted?: boolean;
+  /** Name has been read back and confirmed by the caller. */
+  nameConfirmed?: boolean;
+  /** Valid postcode waiting for the caller to confirm the spoken read-back. */
+  pendingPostcode?: string;
+  unclearAttempts?: number;
 }
 
 const NON_NAME_WORDS = new Set([
@@ -495,6 +501,10 @@ export function isInCallChangeOfMind(utterance: string): boolean {
   );
 }
 
+function wantsBookingHint(utterance: string): boolean {
+  return /\b(?:book|slot|appointment|tomorrow|schedule|yes\s+please|go\s+ahead|confirm)\b/i.test(utterance);
+}
+
 export function isExplicitCallbackRequest(utterance: string): boolean {
   return /\b(?:call\s*(?:me\s*)?back|callback|have\s+\w+\s+call)\b/i.test(utterance);
 }
@@ -645,6 +655,7 @@ function formatNameCandidate(raw: string): string | undefined {
   for (const w of words) {
     if (!/^[A-Za-z][A-Za-z'\-]{1,24}$/.test(w)) return undefined;
     if (NON_NAME_WORDS.has(w.toLowerCase())) return undefined;
+    if (looksLikePostcodeFragment(w)) return undefined;
   }
 
   return words
@@ -840,12 +851,8 @@ export class ConversationOrchestrator {
 
   buildReturningGreeting(session: CallSession): string | null {
     if (!session.returningCaller?.callerName) return null;
-    const prevService = session.returningCaller.serviceRequested;
-    const prevPostcode = session.returningCaller.postcode;
-    if (prevService && prevPostcode) {
-      return `Hi ${session.returningCaller.callerName}, good to hear from you again—are you calling back about the ${prevService} at ${prevPostcode}?`;
-    }
-    return `Hi ${session.returningCaller.callerName}, good to hear from you again—how can I help today?`;
+    // Welcome greeting already opened with the company name. Do not speak a second opening.
+    return null;
   }
 
   private matchService(text: string): ServiceOffering | undefined {
@@ -891,6 +898,9 @@ export class ConversationOrchestrator {
   private canUpdateCallerName(session: CallSession, utterance: string): boolean {
     if (!session.record.callerName) return true;
     if (isExplicitNameCorrection(utterance)) return true;
+    if (!session.nameConfirmed && session.lastAskedField === "callerName") {
+      return /\b(?:no|nope|wrong)\b/i.test(utterance);
+    }
     return session.lastAskedField === "callerName" && !session.record.bookingId;
   }
 
@@ -1507,12 +1517,48 @@ export class ConversationOrchestrator {
     // 3. EXTRACT STRUCTURED FIELDS (NAME, ADDRESS, SERVICE)
     const maybeName =
       this.extractName(utterance, session.lastAskedField) ??
-      (!session.record.callerName && !/\d/.test(utterance)
+      (!session.record.callerName &&
+      !/\d/.test(utterance) &&
+      utterance.trim().split(/\s+/).length >= 2 &&
+      !looksLikePostcodeFragment(utterance)
         ? this.extractName(utterance, "callerName")
         : undefined);
+    const answeringNameConfirm =
+      Boolean(session.record.callerName) &&
+      !session.nameConfirmed &&
+      session.lastAskedField === "callerName";
     if (maybeName && this.canUpdateCallerName(session, utterance)) {
       session.record.callerName = maybeName;
       session.record.extractedFields.callerName = maybeName;
+      session.nameConfirmed = /\b(?:my\s+name\s+is|name's|this\s+is|call\s+me)\b/i.test(utterance);
+    }
+    if (answeringNameConfirm && session.record.callerName && !session.nameConfirmed) {
+      const denied = /\b(?:no|nope|wrong|not me)\b/i.test(utterance) && !isShortAffirmative(utterance);
+      if (denied) {
+        session.record.callerName = undefined;
+        delete session.record.extractedFields.callerName;
+      } else {
+        session.nameConfirmed = true;
+      }
+    }
+    if (session.record.callerName && looksLikePostcodeFragment(session.record.callerName)) {
+      session.record.callerName = undefined;
+      delete session.record.extractedFields.callerName;
+      session.nameConfirmed = false;
+    }
+
+    if (maybeName && session.record.callerName && !session.nameConfirmed && !wantsBookingHint(utterance)) {
+      session.lastAskedField = "callerName";
+      const spokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
     }
 
     const maybeAddress = this.extractAddress(utterance);
@@ -1571,6 +1617,25 @@ export class ConversationOrchestrator {
         session.postcodeAttempts = 0;
         if (pcResult.zone === "core") {
           justCapturedCorePostcode = pcResult.normalisedPostcode;
+          const spoken = speakUkPostcode(pcResult.normalisedPostcode);
+          const postcodeOnly =
+            session.lastAskedField === "postcode" ||
+            utterance.trim().split(/\s+/).length <= 8;
+          if (spoken && postcodeOnly) {
+            const spokenText = session.record.callerName
+              ? `Just to check, that's ${pcResult.normalisedPostcode}: ${spoken}. Is that right?`
+              : `Just to check, that's ${pcResult.normalisedPostcode}: ${spoken}. Is that right? And could I take your name please?`;
+            session.lastAskedField = session.record.callerName ? "slot" : "callerName";
+            const latencyMs = Math.round(performance.now() - t0);
+            session.record.transcript.push({
+              speaker: "ai",
+              text: spokenText,
+              timestamp: new Date().toISOString(),
+              latencyMs,
+            });
+            this.store.upsertCall(session.record);
+            return { spokenText, endCall: false, latencyMs };
+          }
         }
       }
 
@@ -1593,9 +1658,10 @@ export class ConversationOrchestrator {
         };
       }
 
-      if (pcResult.zone === "invalid" && !this.claudeClient?.isConfigured()) {
+      if (pcResult.zone === "invalid") {
         session.postcodeAttempts += 1;
         let spokenText: string;
+        const attempt = parsePostcodeAttempt(utterance);
         if (session.postcodeAttempts >= 2 && !session.postcodeSmsFallbackSent) {
           session.postcodeSmsFallbackSent = true;
           const uploadUrl = `${this.config.publicBaseUrl}/upload/${encodeURIComponent(session.callSid)}?mode=postcode`;
@@ -1610,8 +1676,9 @@ export class ConversationOrchestrator {
             : `Sorry, the line's making that postcode tricky to catch — I've just texted you a quick link where you can tap in your postcode. In the meantime, could I take your name please?`;
           session.lastAskedField = session.record.callerName ? "slot" : "callerName";
         } else {
-          spokenText =
-            "Sorry, I didn't quite catch that postcode — could you spell the letters and numbers slowly for me?";
+          spokenText = attempt.prompt.toLowerCase().includes("didn't")
+            ? attempt.prompt
+            : `Sorry, I didn't quite catch that postcode. ${attempt.prompt}`;
           session.lastAskedField = "postcode";
         }
 
@@ -1797,19 +1864,37 @@ export class ConversationOrchestrator {
             claudeSpokenText =
               "Of course — which day and time would you prefer instead? I can check the next few days for you.";
           }
+        } else if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked && !session.record.callerName) {
+          session.lastAskedField = "callerName";
+          claudeSpokenText = "Before I book that in, could I take your name please?";
+        } else if (
+          claudeResult.readyToBook &&
+          hasPostcodeIfRequired &&
+          !session.record.booked &&
+          session.record.callerName &&
+          !session.nameConfirmed
+        ) {
+          session.lastAskedField = "callerName";
+          claudeSpokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
         } else if (claudeResult.readyToBook && hasPostcodeIfRequired && !session.record.booked) {
           const bookRes = await this.executeBooking(session, {
             matchedService: matchedService ?? this.matchService(session.record.serviceRequested ?? ""),
             requestedDateYmd,
             timePreference,
           });
-          if (bookRes.requestedDateUnavailable) {
+          if (bookRes.booked && bookRes.label) {
+            claudeSpokenText = `That's all booked in for ${bookRes.serviceName}${bookRes.priceText ?? ""} on ${bookRes.label}. Is there anything else I can help with?`;
+          } else if (bookRes.requestedDateUnavailable) {
             if (bookRes.nextAvailableDateYmd) {
               session.record.extractedFields.offeredDateYmd = bookRes.nextAvailableDateYmd;
             }
             session.lastAskedField = "slot";
             claudeSpokenText = this.unavailableDateSpokenText(session, bookRes, timePreference);
           }
+        }
+
+        if (session.record.booked && !isGoodbyeOrClosingPhrase(utterance) && !/anything else/i.test(claudeSpokenText)) {
+          claudeSpokenText = `${claudeSpokenText.replace(/\s+$/, "")} Is there anything else I can help with?`;
         }
 
         // Deterministic safety guard: never let Claude accidentally transfer or hang up
@@ -1829,10 +1914,7 @@ export class ConversationOrchestrator {
             isInCallChangeOfMind(utterance) ||
             /\?/.test(utterance) ||
             Boolean(session.record.booked));
-        const guardedEndCall =
-          Boolean(claudeResult.endCall) &&
-          isGoodbyeOrClosingPhrase(utterance) &&
-          !midCallChangeOrQuestion;
+        const guardedEndCall = isGoodbyeOrClosingPhrase(utterance) && !midCallChangeOrQuestion;
 
         const shouldWarmTransfer =
           (guardedWarmTransfer || triage.severity === "level1_urgent") &&
@@ -2079,6 +2161,40 @@ export class ConversationOrchestrator {
       return { spokenText, endCall: false, latencyMs };
     }
 
+    if (wantsBooking && hasPostcodeIfRequired && !session.record.booked && !session.record.callerName) {
+      session.lastAskedField = "callerName";
+      const spokenText = "Before I book that in, could I take your name please?";
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
+    if (
+      wantsBooking &&
+      hasPostcodeIfRequired &&
+      !session.record.booked &&
+      session.record.callerName &&
+      !session.nameConfirmed
+    ) {
+      session.lastAskedField = "callerName";
+      const spokenText = `Thanks. Just to confirm, is your name ${session.record.callerName}?`;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
     if (wantsBooking && hasPostcodeIfRequired && !session.record.booked) {
       const timePreference = this.currentTimePreference(session, utterance);
       const shortYes = /^(?:yes|yeah|yep|yea|sure|please|yes please|yeah please)\.?$/i.test(utterance.trim());
@@ -2219,6 +2335,15 @@ export class ConversationOrchestrator {
     session.record.endedAt = new Date(endedAtMs).toISOString();
     session.record.durationSeconds = durationSeconds;
     session.record.estimatedCostGbp = callCostGbp;
+    if (!session.record.endReason) {
+      session.record.endReason = "call_finalised";
+      session.record.endedBy = session.record.endedBy ?? "app";
+      session.record.transcript.push({
+        speaker: "system",
+        text: `[call-end] ${session.record.endReason}`,
+        timestamp: new Date(endedAtMs).toISOString(),
+      });
+    }
 
     this.store.recordSpendGbp(callCostGbp, new Date(endedAtMs));
 

@@ -551,7 +551,7 @@ export class ClaudeConversationClient {
     const historyMessages: Array<{ role: "user" | "assistant"; content: string }> = [];
     const recentTurns = ctx.record.transcript
       .filter((t) => t.speaker === "caller" || t.speaker === "ai")
-      .slice(-10);
+      .slice(-6);
 
     for (const turn of recentTurns) {
       const role: "user" | "assistant" = turn.speaker === "caller" ? "user" : "assistant";
@@ -584,7 +584,7 @@ export class ClaudeConversationClient {
         },
         body: JSON.stringify({
           model: this.model,
-          max_tokens: 512,
+          max_tokens: 320,
           temperature: 0.3,
           system: systemPrompt,
           tools: [RESPOND_TO_CALLER_TOOL_DEF],

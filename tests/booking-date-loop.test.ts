@@ -98,7 +98,7 @@ describe("ClaudeConversationClient structured responses", () => {
         tools?: Array<{ name: string }>;
         tool_choice?: { type: string; name: string };
       };
-      expect(body.max_tokens).toBe(512);
+      expect(body.max_tokens).toBe(320);
       expect(body.tools?.[0]?.name).toBe("respond_to_caller");
       expect(body.tool_choice).toEqual({ type: "tool", name: "respond_to_caller" });
       return new Response(

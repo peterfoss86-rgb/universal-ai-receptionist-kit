@@ -182,6 +182,11 @@ const CompanyConfigSchema = z.object({
       handoverNumbers: z.array(z.string()).optional(),
       handoverTimeoutSeconds: z.number().int().min(5).max(60).optional(),
       afterHoursHandover: z.enum(["on_call", "message"]).optional(),
+      silencePromptMs: z.number().int().min(4000).max(20000).optional(),
+      silenceSecondPromptMs: z.number().int().min(4000).max(15000).optional(),
+      silenceHangupMs: z.number().int().min(20000).max(60000).optional(),
+      speechTimeoutMs: z.number().int().min(600).max(5000).optional(),
+      interruptSensitivity: z.enum(["low", "medium", "high"]).optional(),
     })
     .optional(),
   smsTemplates: z.object({

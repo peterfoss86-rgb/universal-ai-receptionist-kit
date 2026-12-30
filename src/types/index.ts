@@ -333,6 +333,16 @@ export interface ClientExtras {
   handoverTimeoutSeconds?: number;
   /** Out of hours: transfer to the on-call number, or take a message. Default message. */
   afterHoursHandover?: "on_call" | "message";
+  /** Milliseconds of silence after TTS finishes before the first gentle prompt. Default 10000. */
+  silencePromptMs?: number;
+  /** Milliseconds after the first prompt before the second prompt. Default 8000. */
+  silenceSecondPromptMs?: number;
+  /** Total silence in milliseconds before a polite goodbye. Default 30000. */
+  silenceHangupMs?: number;
+  /** ConversationRelay speechTimeout in ms (600-5000). Default 5000 so pauses while reading a postcode are not treated as the end of the turn. */
+  speechTimeoutMs?: number;
+  /** How easily background noise barges in: low, medium, or high. Default low. */
+  interruptSensitivity?: "low" | "medium" | "high";
 }
 
 export interface CalendarConnection {
@@ -507,6 +517,9 @@ export interface CallRecord {
   spamBlocked?: boolean;
   uploadedPhotos?: UploadedPhotoRecord[];
   warmTransferStatus?: "initiated" | "accepted" | "declined" | "failed" | "dry_run";
+  /** Exact reason this call ended, written to the call record. */
+  endReason?: string;
+  endedBy?: "app" | "caller" | "twilio" | "relay";
 }
 
 export interface SmsLogEntry {
