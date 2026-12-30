@@ -10,6 +10,11 @@ import type {
 } from "../types/index.js";
 import { toCompanyConfig } from "../config/loader.js";
 import { normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
+import {
+  DEFAULT_SPAM_GUARD_ENABLED,
+  isSpamCall,
+  normaliseSpamBlocklist,
+} from "../triage/spamGuard.js";
 
 export interface StorePersistenceState {
   calls: CallRecord[];
@@ -49,10 +54,7 @@ export class ReceptionistStore {
           spendByMonthGbp: loaded.spendByMonthGbp ?? {},
           spendWarningAlertedMonth: loaded.spendWarningAlertedMonth ?? {},
           clients: Array.isArray(loaded.clients)
-            ? loaded.clients.map((client) => ({
-                ...client,
-                productTier: client.productTier === "text_back" ? "text_back" : "ai_receptionist",
-              }))
+            ? loaded.clients.map((client) => this.withTier(client))
             : [],
           activeDemoClientId: loaded.activeDemoClientId ?? null,
         };
@@ -89,7 +91,7 @@ export class ReceptionistStore {
 
   findRecentCallerHistory(callerPhone: string, clientId?: string): CallRecord | undefined {
     return this.state.calls.find((c) => {
-      if (c.callerPhone !== callerPhone || c.category === "Spam") return false;
+      if (c.callerPhone !== callerPhone || isSpamCall(c)) return false;
       if (!clientId) return true;
       return !c.clientId || c.clientId === clientId;
     });
@@ -108,6 +110,8 @@ export class ReceptionistStore {
         createdAt: nowIso,
         updatedAt: nowIso,
         config: company,
+        spamBlocklist: [],
+        spamGuardEnabled: DEFAULT_SPAM_GUARD_ENABLED,
       };
       this.state.clients = [seeded];
       this.state.activeDemoClientId = seeded.id;
@@ -136,6 +140,8 @@ export class ReceptionistStore {
     return {
       ...client,
       productTier: client.productTier === "text_back" ? "text_back" : "ai_receptionist",
+      spamBlocklist: normaliseSpamBlocklist(client.spamBlocklist ?? []),
+      spamGuardEnabled: client.spamGuardEnabled !== false,
       config: { ...client.config },
     };
   }
@@ -198,11 +204,35 @@ export class ReceptionistStore {
   }
 
   upsertClient(profile: ClientProfile): ClientProfile {
-    const idx = this.state.clients.findIndex((c) => c.id === profile.id);
-    if (idx >= 0) this.state.clients[idx] = profile;
-    else this.state.clients.push(profile);
+    const normalised = this.withTier(profile);
+    const idx = this.state.clients.findIndex((c) => c.id === normalised.id);
+    if (idx >= 0) this.state.clients[idx] = normalised;
+    else this.state.clients.push(normalised);
     this.persist();
-    return profile;
+    return normalised;
+  }
+
+  addSpamNumber(clientId: string, rawPhone: unknown): ClientProfile | undefined {
+    const client = this.state.clients.find((c) => c.id === clientId);
+    if (!client) return undefined;
+    const phone = normaliseUkPhoneToE164(rawPhone);
+    if (!phone) return undefined;
+    const next = normaliseSpamBlocklist([...(client.spamBlocklist ?? []), phone]);
+    client.spamBlocklist = next;
+    client.updatedAt = new Date().toISOString();
+    this.persist();
+    return this.withTier(client);
+  }
+
+  removeSpamNumber(clientId: string, rawPhone: unknown): ClientProfile | undefined {
+    const client = this.state.clients.find((c) => c.id === clientId);
+    if (!client) return undefined;
+    const phone = normaliseUkPhoneToE164(rawPhone);
+    if (!phone) return undefined;
+    client.spamBlocklist = (client.spamBlocklist ?? []).filter((n) => !phonesMatch(n, phone));
+    client.updatedAt = new Date().toISOString();
+    this.persist();
+    return this.withTier(client);
   }
 
   setActiveDemoClientId(id: string | null): void {
@@ -240,7 +270,7 @@ export class ReceptionistStore {
     return this.state.calls.filter(
       (c) =>
         !c.booked &&
-        c.category !== "Spam" &&
+        !isSpamCall(c) &&
         c.category !== "Out of Area" &&
         c.category !== "Safety Redirect"
     );

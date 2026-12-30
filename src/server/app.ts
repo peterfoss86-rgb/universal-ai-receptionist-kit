@@ -23,6 +23,7 @@ import {
   buildIncomingRouteTwiml,
   buildPressOneResultTwiml,
   buildPressOneWhisperTwiml,
+  buildSpamBlockedTwiml,
   buildWarmTransferDecisionTwiml,
   buildWarmTransferWhisperTwiml,
 } from "./twiml.js";
@@ -44,6 +45,13 @@ import {
 import { extractDialledNumber, normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
 import { TRADE_PRESETS } from "../clients/presets.js";
 import { buildClientRuntime, type ClientRuntime } from "../clients/runtime.js";
+import { calculateClientRoi } from "../dashboard/roi.js";
+import {
+  DEFAULT_MONTHLY_FEE_GBP,
+  isSpamGuardEnabled,
+  normaliseSpamBlocklist,
+  shouldBlockCaller,
+} from "../triage/spamGuard.js";
 
 function escHtml(value: unknown): string {
   return String(value ?? "")
@@ -146,6 +154,16 @@ export function createReceptionistServer(
     clientId: DEFAULT_CLIENT_ID,
     companyName: config.companyName,
     updatedAt: store.getDefaultClient()?.updatedAt ?? nowProvider().toISOString(),
+    client: store.getDefaultClient() ?? {
+      id: DEFAULT_CLIENT_ID,
+      productTier: "ai_receptionist",
+      isDefault: true,
+      createdAt: nowProvider().toISOString(),
+      updatedAt: nowProvider().toISOString(),
+      config: templateCompany,
+      spamBlocklist: [],
+      spamGuardEnabled: true,
+    },
     config,
     sms,
     calendar,
@@ -163,16 +181,23 @@ export function createReceptionistServer(
   };
 
   const runtimeForClient = (client: ClientProfile | undefined): ClientRuntime => {
-    if (!client) return defaultRuntime;
+    if (!client) {
+      const fallback = store.getDefaultClient();
+      return fallback ? { ...defaultRuntime, client: fallback } : defaultRuntime;
+    }
     const isUntouchedDefault =
       client.isDefault &&
       client.id === DEFAULT_CLIENT_ID &&
       client.updatedAt === defaultRuntime.updatedAt &&
       client.config.companyName === config.companyName;
-    if (isUntouchedDefault) return defaultRuntime;
+    if (isUntouchedDefault) {
+      return { ...defaultRuntime, client, updatedAt: client.updatedAt };
+    }
 
     const cached = runtimeCache.get(client.id);
-    if (cached && cached.updatedAt === client.updatedAt) return cached;
+    if (cached && cached.updatedAt === client.updatedAt) {
+      return { ...cached, client };
+    }
 
     const built = buildClientRuntime({
       client,
@@ -205,6 +230,85 @@ export function createReceptionistServer(
     const runtime = runtimeForClient(resolved.client);
     if (callSid) callClientMap.set(callSid, runtime.clientId);
     return runtime;
+  };
+
+  const parseOptionalGbp = (raw: unknown, fallback?: number): number | undefined => {
+    if (raw === undefined || raw === null || raw === "") return fallback;
+    const num = typeof raw === "number" ? raw : Number(String(raw).replace(/[£,]/g, ""));
+    if (!Number.isFinite(num) || num < 0) return fallback;
+    return num;
+  };
+
+  const applyClientGuardFields = (
+    profile: ClientProfile,
+    body: Record<string, unknown>,
+    existing?: ClientProfile
+  ): ClientProfile => {
+    const spamGuardEnabled =
+      body.spamGuardEnabled !== undefined
+        ? body.spamGuardEnabled !== false && body.spamGuardEnabled !== "false"
+        : existing?.spamGuardEnabled !== false;
+    const spamBlocklist =
+      body.spamBlocklist !== undefined
+        ? normaliseSpamBlocklist(body.spamBlocklist)
+        : normaliseSpamBlocklist(existing?.spamBlocklist ?? []);
+    return {
+      ...profile,
+      spamGuardEnabled,
+      spamBlocklist,
+      monthlyFeeGbp:
+        parseOptionalGbp(body.monthlyFeeGbp, existing?.monthlyFeeGbp) ?? DEFAULT_MONTHLY_FEE_GBP,
+      averageJobValueGbp: parseOptionalGbp(
+        body.averageJobValueGbp,
+        existing?.averageJobValueGbp
+      ),
+    };
+  };
+
+  const logSpamBlockedInteraction = (params: {
+    callSid: string;
+    callerPhone: string;
+    clientId: string;
+    companyName: string;
+    reason: string;
+    channel: "voice" | "sms";
+  }) => {
+    store.upsertCall({
+      callSid: params.callSid,
+      callerPhone: params.callerPhone,
+      clientId: params.clientId,
+      companyName: params.companyName,
+      startedAt: nowProvider().toISOString(),
+      endedAt: nowProvider().toISOString(),
+      durationSeconds: 0,
+      category: "spam_blocked",
+      safetyAlerts: [],
+      extractedFields: {},
+      booked: false,
+      unbookedReason: params.reason,
+      transcript: [
+        {
+          speaker: "system",
+          text: `[spam_blocked] ${params.channel} from ${params.callerPhone}: ${params.reason}`,
+          timestamp: nowProvider().toISOString(),
+        },
+      ],
+      smsSentIds: [],
+      fsmSynced: false,
+      estimatedCostGbp: 0,
+      spamBlocked: true,
+      callerSentiment: "calm",
+      priorityEscalation: false,
+    });
+  };
+
+  const rejectSpamIfNeeded = (params: {
+    client: ClientProfile | undefined;
+    callerPhone: string;
+    utterance?: string;
+  }) => {
+    if (!isSpamGuardEnabled(params.client)) return { blocked: false as const };
+    return shouldBlockCaller(params);
   };
 
   const runtimeFromCallSid = (callSid?: string): ClientRuntime => {
@@ -266,6 +370,7 @@ export function createReceptionistServer(
     "/api/setup",
     "/api/claude",
     "/api/clients",
+    "/api/calls",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -329,6 +434,20 @@ export function createReceptionistServer(
     const isVip = modeManager.isVipCaller(callerPhone, callConfig);
     const returning = store.findRecentCallerHistory(callerPhone, runtime.clientId);
     const client = store.getClient(runtime.clientId);
+    const spam = rejectSpamIfNeeded({ client, callerPhone });
+    if (spam.blocked) {
+      const callSid = String(req.body?.CallSid ?? `CA_spam_${Date.now()}`);
+      logSpamBlockedInteraction({
+        callSid,
+        callerPhone,
+        clientId: runtime.clientId,
+        companyName: runtime.companyName,
+        reason: spam.reason ?? "spam_blocked",
+        channel: "voice",
+      });
+      res.type("text/xml").send(buildSpamBlockedTwiml(runtime.companyName));
+      return;
+    }
     const textBackOnly = store.clientProductTier(client) === "text_back";
     const effectiveMode = textBackOnly ? "failover_only" : mode;
 
@@ -389,6 +508,21 @@ export function createReceptionistServer(
     }
     const runtime = runtimeFromRequest(req);
     const callerPhone = String(req.body?.From ?? "+447700900000");
+    const client = store.getClient(runtime.clientId);
+    const spam = rejectSpamIfNeeded({ client, callerPhone });
+    if (spam.blocked) {
+      const callSid = String(req.body?.CallSid ?? `CA_spam_${Date.now()}`);
+      logSpamBlockedInteraction({
+        callSid,
+        callerPhone,
+        clientId: runtime.clientId,
+        companyName: runtime.companyName,
+        reason: spam.reason ?? "spam_blocked",
+        channel: "voice",
+      });
+      res.type("text/xml").send(buildSpamBlockedTwiml(runtime.companyName));
+      return;
+    }
     const returning = store.findRecentCallerHistory(callerPhone, runtime.clientId);
     res.type("text/xml").send(
       buildConversationRelayTwiml(runtime.config, {
@@ -536,6 +670,20 @@ export function createReceptionistServer(
     const runtime = runtimeFromRequest(req);
     const from = String(req.body?.From ?? "");
     const body = String(req.body?.Body ?? "");
+    const client = store.getClient(runtime.clientId);
+    const spam = rejectSpamIfNeeded({ client, callerPhone: from, utterance: body });
+    if (spam.blocked) {
+      logSpamBlockedInteraction({
+        callSid: String(req.body?.MessageSid ?? req.body?.SmsSid ?? `SM_spam_${Date.now()}`),
+        callerPhone: from,
+        clientId: runtime.clientId,
+        companyName: runtime.companyName,
+        reason: spam.reason ?? "spam_blocked",
+        channel: "sms",
+      });
+      res.json({ accepted: false, spamBlocked: true, reason: spam.reason ?? "spam_blocked" });
+      return;
+    }
     const result = modeManager.handleSmsOverrideCommand(
       from,
       body,
@@ -847,15 +995,18 @@ export function createReceptionistServer(
         sharedTwilioNumber: dedicated ?? sharedDemoNumber,
       });
       const nowIso = nowProvider().toISOString();
-      const profile: ClientProfile = {
-        id: `client_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        twilioNumber: dedicated,
-        productTier: parseProductTier(body.productTier),
-        isDefault: false,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        config: company,
-      };
+      const profile: ClientProfile = applyClientGuardFields(
+        {
+          id: `client_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          twilioNumber: dedicated,
+          productTier: parseProductTier(body.productTier),
+          isDefault: false,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          config: company,
+        },
+        body
+      );
       store.upsertClient(profile);
       invalidateRuntime(profile.id);
       res.status(201).json({ client: profile });
@@ -883,16 +1034,20 @@ export function createReceptionistServer(
         existing: existing.config,
         sharedTwilioNumber: dedicated ?? sharedDemoNumber,
       });
-      const updated: ClientProfile = {
-        ...existing,
-        twilioNumber: dedicated,
-        productTier:
-          body.productTier !== undefined
-            ? parseProductTier(body.productTier)
-            : existing.productTier ?? "ai_receptionist",
-        updatedAt: nowProvider().toISOString(),
-        config: company,
-      };
+      const updated: ClientProfile = applyClientGuardFields(
+        {
+          ...existing,
+          twilioNumber: dedicated,
+          productTier:
+            body.productTier !== undefined
+              ? parseProductTier(body.productTier)
+              : existing.productTier ?? "ai_receptionist",
+          updatedAt: nowProvider().toISOString(),
+          config: company,
+        },
+        body,
+        existing
+      );
       store.upsertClient(updated);
       invalidateRuntime(updated.id);
       res.json({ client: updated });
@@ -910,6 +1065,90 @@ export function createReceptionistServer(
     }
     invalidateRuntime(String(req.params.id ?? ""));
     res.json({ ok: true, activeDemoClientId: store.getActiveDemoClientId() });
+  });
+
+  app.get("/api/clients/:id/roi", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const monthKey =
+      typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month)
+        ? req.query.month
+        : nowProvider().toISOString().slice(0, 7);
+    res.json(
+      calculateClientRoi({
+        client,
+        calls: store.listCalls(),
+        defaultClientId: DEFAULT_CLIENT_ID,
+        now: nowProvider(),
+        monthKey,
+      })
+    );
+  });
+
+  app.post("/api/clients/:id/block-spam", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const body = clientBody(req);
+    const phone = normaliseUkPhoneToE164(body.phone ?? body.callerPhone);
+    if (!phone) {
+      res.status(400).json({ error: "Please enter a valid UK phone number to block." });
+      return;
+    }
+    const updated = store.addSpamNumber(client.id, phone);
+    invalidateRuntime(client.id);
+    res.json({ client: updated, blocked: phone });
+  });
+
+  app.post("/api/clients/:id/unblock-spam", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const body = clientBody(req);
+    const phone = normaliseUkPhoneToE164(body.phone ?? body.callerPhone);
+    if (!phone) {
+      res.status(400).json({ error: "Please enter a valid UK phone number to unblock." });
+      return;
+    }
+    const updated = store.removeSpamNumber(client.id, phone);
+    invalidateRuntime(client.id);
+    res.json({ client: updated, unblocked: phone });
+  });
+
+  app.post("/api/calls/:callSid/block-spam", (req, res) => {
+    const call = store.getCall(String(req.params.callSid ?? ""));
+    if (!call) {
+      res.status(404).json({ error: "That call could not be found." });
+      return;
+    }
+    const clientId = call.clientId ?? store.getDefaultClient()?.id;
+    if (!clientId) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const updated = store.addSpamNumber(clientId, call.callerPhone);
+    if (!updated) {
+      res.status(400).json({ error: "Please enter a valid UK phone number to block." });
+      return;
+    }
+    call.spamBlocked = true;
+    if (call.category !== "Spam") call.category = "spam_blocked";
+    call.priorityEscalation = false;
+    call.callerSentiment = "calm";
+    call.angerLevel = "calm";
+    call.deescalationTriggered = false;
+    call.ownerSummarySms = undefined;
+    call.unbookedReason = "Number blocked as spam";
+    store.upsertCall(call);
+    invalidateRuntime(clientId);
+    res.json({ client: updated, call, blocked: updated.spamBlocklist });
   });
 
   app.post("/api/clients/:id/set-demo", (req, res) => {
@@ -955,15 +1194,25 @@ export function createReceptionistServer(
   // 12. Laptop-friendly multi-client dashboard
   app.get("/dashboard", (req, res) => {
     const origin = requestOrigin(req, config.publicBaseUrl);
+    const clients = store.listClients();
     const html = renderDashboardHtml({
       config,
       calls: store.listCalls(),
       unbookedLeads: store.getUnbookedLeads(),
       spend: store.getSpendStatus(nowProvider()),
-      clients: store.listClients(),
+      clients,
       activeDemoClientId: store.getActiveDemoClientId(),
       webhooks: webhookUrls(origin),
       demoNumberDisplay: "07427 135 413",
+      roiReports: clients.map((client) =>
+        calculateClientRoi({
+          client,
+          calls: store.listCalls(),
+          defaultClientId: DEFAULT_CLIENT_ID,
+          now: nowProvider(),
+        })
+      ),
+      ownerAlertsDryRun: dryRun,
     });
     res.type("text/html").send(html);
   });
@@ -981,7 +1230,7 @@ export function createReceptionistServer(
         if (client) {
           const runtime = runtimeForClient(client);
           if (msg.callSid) callClientMap.set(msg.callSid, runtime.clientId);
-          return runtime;
+          return { ...runtime, client };
         }
       }
       if (msg.callSid && callClientMap.has(msg.callSid)) {

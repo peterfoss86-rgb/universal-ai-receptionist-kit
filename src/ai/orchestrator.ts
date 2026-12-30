@@ -1,4 +1,11 @@
 import { detectSpamOrSalesCall, runSafetyTriage } from "../triage/safetyTriage.js";
+import {
+  detectCallerSentiment,
+  detectRuleBasedAnger,
+  mergeCallerSentiment,
+} from "../triage/callerSentiment.js";
+import { isSpamCall, shouldBlockCaller } from "../triage/spamGuard.js";
+import { buildOwnerSummarySms } from "../dashboard/ownerSummary.js";
 import { checkPostcodeServiceArea, normaliseUkPostcode } from "../routing/postcodeRouter.js";
 import {
   createDefaultClaudeClient,
@@ -643,24 +650,6 @@ function formatNameCandidate(raw: string): string | undefined {
     .join(" ");
 }
 
-function detectRuleBasedAnger(text: string): AngerLevel {
-  if (
-    /\b(?:ridiculous|furious|livid|useless|terrible|disgusting|unacceptable|fed\s+up|sick\s+of|bloody|fucking|pissed\s+off|speak\s+to\s+(?:a\s+real\s+person|the\s+manager|the\s+owner)|kept\s+repeating|waste\s+of\s+time)\b/i.test(
-      text
-    )
-  ) {
-    return "angry";
-  }
-  if (
-    /\b(?:frustrated|annoyed|freezing|waiting\s+(?:all\s+day|for\s+hours|ages)|oh\s+my\s+god|come\s+on|already\s+told\s+you)\b/i.test(
-      text
-    )
-  ) {
-    return "frustrated";
-  }
-  return "calm";
-}
-
 export class ConversationOrchestrator {
   private readonly config: ResolvedConfig;
   private readonly calendar: CalendarAdapter;
@@ -718,6 +707,8 @@ export class ConversationOrchestrator {
       fsmSynced: false,
       estimatedCostGbp: 0,
       angerLevel: "calm",
+      callerSentiment: "calm",
+      priorityEscalation: false,
     };
 
     this.store.upsertCall(record);
@@ -738,6 +729,38 @@ export class ConversationOrchestrator {
       postcodeSmsFallbackSent: false,
       callbackConfirmed: false,
     };
+  }
+
+  private applyCallerSentiment(
+    session: CallSession,
+    utterance: string,
+    extra: {
+      claudeCallerSentiment?: string;
+      claudeAngerLevel?: AngerLevel;
+      claudeSentiment?: string;
+      claudePriorityEscalation?: boolean;
+      urgentTriggered?: boolean;
+    } = {}
+  ): void {
+    const detected = detectCallerSentiment({
+      utterance,
+      ...extra,
+    });
+    session.record.callerSentiment = mergeCallerSentiment(
+      session.record.callerSentiment,
+      detected.callerSentiment
+    );
+    if (
+      detected.angerLevel === "angry" ||
+      (detected.angerLevel === "frustrated" && session.record.angerLevel !== "angry")
+    ) {
+      session.record.angerLevel = detected.angerLevel;
+      session.record.sentiment = detected.angerLevel;
+      session.record.deescalationTriggered = true;
+    }
+    if (detected.priorityEscalation) {
+      session.record.priorityEscalation = true;
+    }
   }
 
   buildReturningGreeting(session: CallSession): string | null {
@@ -1187,6 +1210,8 @@ export class ConversationOrchestrator {
         session.safetyBlocked = true;
         session.record.category = "Safety Redirect";
         session.record.unbookedReason = triage.ruleName ?? "Safety emergency redirect";
+        session.record.callerSentiment = "urgent";
+        session.record.priorityEscalation = true;
       }
 
       const spokenText = triage.spokenResponse ?? "Please call 999 if anyone is in immediate danger.";
@@ -1213,12 +1238,23 @@ export class ConversationOrchestrator {
       };
     }
 
-    // 2. SPAM / ROBOCALL / COLD-SALES FILTER
-    const spamCheck = detectSpamOrSalesCall(utterance);
-    if (spamCheck.isSpam) {
-      session.record.category = "Spam";
-      session.record.unbookedReason = spamCheck.reason;
-      const spokenText = `Thanks for calling ${this.config.companyName}, but we're not looking for marketing or sales offers at the moment. Have a good day.`;
+    // 2. SPAM / ROBOCALL / COLD-SALES FILTER (per-client guard, default on)
+    const client = session.record.clientId
+      ? this.store.getClient(session.record.clientId)
+      : this.store.getDefaultClient();
+    const spamDecision = shouldBlockCaller({
+      client,
+      callerPhone: session.callerPhone,
+      utterance,
+    });
+    if (spamDecision.blocked) {
+      const fromBlocklist = spamDecision.source === "blocklist";
+      session.record.category = fromBlocklist ? "spam_blocked" : "Spam";
+      session.record.spamBlocked = true;
+      session.record.unbookedReason = spamDecision.reason ?? detectSpamOrSalesCall(utterance).reason;
+      const spokenText = fromBlocklist
+        ? `Thanks for calling ${this.config.companyName}. We are not able to take this call. Goodbye.`
+        : `Thanks for calling ${this.config.companyName}, but we're not looking for marketing or sales offers at the moment. Have a good day.`;
       const latencyMs = Math.round(performance.now() - t0);
       session.record.transcript.push({
         speaker: "ai",
@@ -1230,7 +1266,7 @@ export class ConversationOrchestrator {
       return {
         spokenText,
         endCall: true,
-        handoffData: { reason: "spam_rejected" },
+        handoffData: { reason: fromBlocklist ? "spam_blocked" : "spam_rejected" },
         latencyMs,
       };
     }
@@ -1298,13 +1334,11 @@ export class ConversationOrchestrator {
 
     this.rememberSchedulingPreference(session, utterance);
 
-    // Track anger/frustration signal in deterministic mode too
+    // Track anger/frustration/urgency in deterministic mode too
+    this.applyCallerSentiment(session, utterance, {
+      urgentTriggered: triage.urgentTriggered,
+    });
     const ruleAnger = detectRuleBasedAnger(utterance);
-    if (ruleAnger === "angry" || (ruleAnger === "frustrated" && session.record.angerLevel !== "angry")) {
-      session.record.angerLevel = ruleAnger;
-      session.record.sentiment = ruleAnger;
-      session.record.deescalationTriggered = true;
-    }
 
     // 4. POSTCODE VALIDATION & SERVICE-AREA ROUTING (WHEN ENABLED)
     const looksLikeBareNameReply =
@@ -1484,15 +1518,15 @@ export class ConversationOrchestrator {
           }
         }
 
-        // Sentiment & angry-caller tracking
+        // Sentiment & angry-caller tracking (Claude structured output + UK cues)
         session.record.sentiment = claudeResult.sentiment;
-        if (
-          claudeResult.angerLevel === "angry" ||
-          (claudeResult.angerLevel === "frustrated" && session.record.angerLevel !== "angry")
-        ) {
-          session.record.angerLevel = claudeResult.angerLevel;
-          session.record.deescalationTriggered = true;
-        }
+        this.applyCallerSentiment(session, utterance, {
+          claudeCallerSentiment: claudeResult.callerSentiment,
+          claudeAngerLevel: claudeResult.angerLevel,
+          claudeSentiment: claudeResult.sentiment,
+          claudePriorityEscalation: claudeResult.priorityEscalation,
+          urgentTriggered: triage.urgentTriggered || claudeResult.intent === "urgent_transfer",
+        });
 
         // Execute real booking if Claude signals readyToBook and postcode rule satisfied
         const hasPostcodeIfRequired =
@@ -1973,12 +2007,19 @@ export class ConversationOrchestrator {
 
     this.store.recordSpendGbp(callCostGbp, new Date(endedAtMs));
 
-    const skipOwnerNotify =
-      session.record.category === "Spam" ||
-      session.record.category === "Out of Area" ||
-      (session.outOfHoursQuiet && session.record.category !== "Urgent" && session.record.category !== "Safety Redirect");
+    if (!isSpamCall(session.record)) {
+      session.record.ownerSummarySms = buildOwnerSummarySms(session.record, this.config);
+    }
 
-    if (session.record.category !== "Spam" && session.record.category !== "Out of Area") {
+    const skipOwnerNotify =
+      isSpamCall(session.record) ||
+      session.record.category === "Out of Area" ||
+      (session.outOfHoursQuiet &&
+        session.record.category !== "Urgent" &&
+        session.record.category !== "Safety Redirect" &&
+        !session.record.priorityEscalation);
+
+    if (!isSpamCall(session.record) && session.record.category !== "Out of Area") {
       const fsmRes = await this.fsm.syncCallJobCard(session.record);
       session.record.fsmSynced = fsmRes.ok;
     }
@@ -1986,6 +2027,7 @@ export class ConversationOrchestrator {
     if (!skipOwnerNotify) {
       const cardSms = await this.sms.sendOwnerJobCard(session.record, endedAtMs);
       session.record.smsSentIds.push(cardSms.id);
+      session.record.ownerAlertDryRun = cardSms.dryRun;
     }
 
     this.store.upsertCall(session.record);

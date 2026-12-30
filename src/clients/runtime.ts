@@ -12,6 +12,7 @@ export interface ClientRuntime {
   clientId: string;
   companyName: string;
   updatedAt: string;
+  client: ClientProfile;
   config: ResolvedConfig;
   sms: SmsService;
   calendar: CalendarAdapter;
@@ -57,6 +58,7 @@ export function buildClientRuntime(params: {
     clientId: params.client.id,
     companyName: config.companyName,
     updatedAt: params.client.updatedAt,
+    client: params.client,
     config,
     sms,
     calendar,

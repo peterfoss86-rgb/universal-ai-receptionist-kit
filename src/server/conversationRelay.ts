@@ -3,7 +3,8 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { ConversationOrchestrator, CallSession } from "../ai/orchestrator.js";
 import type { TwilioTransferService } from "../integrations/twilioTransfer.js";
 import type { CallModeManager } from "../routing/callModes.js";
-import type { ResolvedConfig } from "../types/index.js";
+import type { ClientProfile, ResolvedConfig } from "../types/index.js";
+import { shouldBlockCaller } from "../triage/spamGuard.js";
 
 interface RelayInboundMessage {
   type: "setup" | "prompt" | "interrupt" | "dtmf" | "error";
@@ -24,6 +25,7 @@ export interface ConversationRelayRuntime {
   transferService?: TwilioTransferService;
   clientId?: string;
   companyName?: string;
+  client?: ClientProfile;
 }
 
 const INTERNAL_ONLY_FRAME_FIELDS = new Set(["latencyMs"]);
@@ -103,6 +105,23 @@ export function attachConversationRelayWs(params: {
           clientId: runtime.clientId,
           companyName: runtime.companyName ?? runtime.config.companyName,
         });
+
+        const spam = shouldBlockCaller({
+          client: runtime.client,
+          callerPhone,
+        });
+        if (spam.blocked) {
+          session.record.category = "spam_blocked";
+          session.record.spamBlocked = true;
+          session.record.unbookedReason = spam.reason ?? "spam_blocked";
+          safeSend({
+            type: "text",
+            token: `Thanks for calling ${runtime.config.companyName}. We are not able to take this call. Goodbye.`,
+            last: true,
+          });
+          safeSend({ type: "end", handoffData: JSON.stringify({ reason: "spam_blocked" }) });
+          return;
+        }
 
         const returningGreeting = runtime.orchestrator.buildReturningGreeting(session);
         if (returningGreeting) {
