@@ -1,4 +1,5 @@
 import { renderTemplate } from "../config/loader.js";
+import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled } from "../clients/extras.js";
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
 
 function escapeXml(str: string): string {
@@ -21,6 +22,12 @@ export function buildGreetingText(config: ResolvedConfig, returningCallerName?: 
   });
   if (returningCallerName) {
     return `Hi ${returningCallerName}, you're through to ${config.companyName}'s AI receptionist, and this call is recorded. How can I help today?`;
+  }
+  if (recordingEnabled(config)) {
+    const consent = clientExtras(config).recordingConsentLine?.trim() || DEFAULT_RECORDING_CONSENT;
+    if (!baseGreeting.toLowerCase().includes("record")) {
+      return `${baseGreeting} ${consent}`;
+    }
   }
   return baseGreeting;
 }
@@ -83,9 +90,17 @@ export function buildConversationRelayHints(config: ResolvedConfig): string {
 
 export function buildConversationRelayTwiml(
   config: ResolvedConfig,
-  opts: { wsUrl: string; returningCallerName?: string; clientId?: string }
+  opts: {
+    wsUrl: string;
+    returningCallerName?: string;
+    clientId?: string;
+    afterHours?: boolean;
+  }
 ): string {
-  const greeting = buildGreetingText(config, opts.returningCallerName);
+  const extras = clientExtras(config);
+  const greeting = opts.afterHours
+    ? extras.afterHoursMessage?.trim() || DEFAULT_AFTER_HOURS_MESSAGE
+    : buildGreetingText(config, opts.returningCallerName);
   const hints = buildConversationRelayHints(config);
   const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
   const effectiveVoiceId =
@@ -102,12 +117,32 @@ export function buildConversationRelayTwiml(
       ]
     : [`${relayOpen} />`];
 
+  const recordingBlock = recordingEnabled(config)
+    ? [
+        "  <Start>",
+        `    <Recording recordingStatusCallback="${escapeXml(config.publicBaseUrl)}/twilio/voice/recording" recordingStatusCallbackEvent="completed" />`,
+        "  </Start>",
+      ]
+    : [];
+
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<Response>",
+    ...recordingBlock,
     `  <Connect action="${escapeXml(failoverUrl)}">`,
     ...relayBlock,
     "  </Connect>",
+    "</Response>",
+  ].join("\n");
+}
+
+export function buildVoicemailTwiml(config: ResolvedConfig): string {
+  const action = `${config.publicBaseUrl}/twilio/voice/voicemail`;
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    "<Response>",
+    `  <Say language="en-GB">Sorry we missed you at ${escapeXml(config.companyName)}. Please leave a short message after the tone.</Say>`,
+    `  <Record maxLength="120" playBeep="true" action="${escapeXml(action)}" recordingStatusCallback="${escapeXml(config.publicBaseUrl)}/twilio/voice/recording" />`,
     "</Response>",
   ].join("\n");
 }
@@ -253,9 +288,13 @@ export function buildIncomingRouteTwiml(params: {
   if (params.mode === "overflow") {
     return buildOverflowScreenTwiml(params.config);
   }
+  const extras = clientExtras(params.config);
+  const afterHours =
+    extras.afterHoursModeEnabled === true && params.mode === "out_of_hours";
   return buildConversationRelayTwiml(params.config, {
     wsUrl: params.wsUrl,
     returningCallerName: params.returningCallerName,
     clientId: params.clientId,
+    afterHours,
   });
 }

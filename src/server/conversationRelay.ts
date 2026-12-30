@@ -5,6 +5,7 @@ import type { TwilioTransferService } from "../integrations/twilioTransfer.js";
 import type { CallModeManager } from "../routing/callModes.js";
 import type { ClientProfile, ResolvedConfig } from "../types/index.js";
 import { shouldBlockCaller } from "../triage/spamGuard.js";
+import { conversationRelayLanguageMessage } from "../ai/language.js";
 
 interface RelayInboundMessage {
   type: "setup" | "prompt" | "interrupt" | "dtmf" | "error";
@@ -186,11 +187,16 @@ export function attachConversationRelayWs(params: {
           // Internal latency tracking only; never sent to Twilio.
           if (process.env.RELAY_LATENCY_LOG === "true") console.debug(`[conversation-relay] turn latency ${outcome.latencyMs}ms`);
         }
+        const language = outcome.languageSwitch ?? session.record.detectedLanguage;
+        if (language && language !== "en-GB") {
+          safeSend(conversationRelayLanguageMessage(language));
+        }
         // Always speak the turn before any transfer work so the caller is never cut off mid-reply.
         safeSend({
           type: "text",
           token: outcome.spokenText,
           last: true,
+          ...(language && language !== "en-GB" ? { lang: language } : {}),
         });
 
         if (outcome.triggerWarmTransfer && runtime.transferService) {
