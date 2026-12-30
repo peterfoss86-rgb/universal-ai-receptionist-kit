@@ -62,6 +62,86 @@ describe("Phase 3 — spam blocklist, sales transcripts, and spam_blocked handli
     expect(detectSpamOrSalesCall("My boiler is not working in TQ1 4AE").isSpam).toBe(false);
   });
 
+  it("does not treat genuine customers as spam just because they mention Google, solar, or marketing", () => {
+    expect(
+      detectSpamOrSalesCall("I found you on your Google listing, my boiler is broken").isSpam
+    ).toBe(false);
+    expect(detectSpamOrSalesCall("Can you quote me to install solar panels?").isSpam).toBe(false);
+    expect(
+      detectSpamOrSalesCall("I run a marketing agency and my heating has broken").isSpam
+    ).toBe(false);
+  });
+
+  it("still ends actual cold-sales calls and keeps explicit blocklist behaviour", async () => {
+    const { bundle, baseUrl } = await startServer();
+    try {
+      const genuineGoogle = bundle.orchestrator.createSession({
+        callSid: "CA_GENUINE_GOOGLE",
+        callerPhone: "+447700900811",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+      });
+      const googleTurn = await bundle.orchestrator.handleCallerTurn(
+        genuineGoogle,
+        "I found you on your Google listing, my boiler is broken"
+      );
+      expect(googleTurn.endCall).toBe(false);
+      expect(genuineGoogle.record.category).not.toBe("Spam");
+      expect(genuineGoogle.record.category).not.toBe("spam_blocked");
+
+      const genuineSolar = bundle.orchestrator.createSession({
+        callSid: "CA_GENUINE_SOLAR",
+        callerPhone: "+447700900812",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+      });
+      const solarTurn = await bundle.orchestrator.handleCallerTurn(
+        genuineSolar,
+        "Can you quote me to install solar panels?"
+      );
+      expect(solarTurn.endCall).toBe(false);
+      expect(genuineSolar.record.category).not.toBe("Spam");
+
+      const genuineAgency = bundle.orchestrator.createSession({
+        callSid: "CA_GENUINE_AGENCY",
+        callerPhone: "+447700900813",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+      });
+      const agencyTurn = await bundle.orchestrator.handleCallerTurn(
+        genuineAgency,
+        "I run a marketing agency and my heating has broken"
+      );
+      expect(agencyTurn.endCall).toBe(false);
+      expect(genuineAgency.record.category).not.toBe("Spam");
+
+      const sales = bundle.orchestrator.createSession({
+        callSid: "CA_COLD_SALES",
+        callerPhone: "+447700900814",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+      });
+      const salesTurn = await bundle.orchestrator.handleCallerTurn(
+        sales,
+        "Hello, we noticed your website and want to offer an SEO package for first page of Google rankings."
+      );
+      expect(salesTurn.endCall).toBe(true);
+      expect(sales.record.category).toBe("Spam");
+
+      const client = bundle.store.getDefaultClient()!;
+      bundle.store.addSpamNumber(client.id, "+447700900815");
+      const blockedXml = await fetch(`${baseUrl}/twilio/voice/incoming`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ From: "+447700900815", CallSid: "CA_BLOCKLIST_KEEP" }),
+      }).then((r) => r.text());
+      expect(blockedXml).toContain("<Hangup");
+      expect(bundle.store.getCall("CA_BLOCKLIST_KEEP")?.category).toBe("spam_blocked");
+    } finally {
+      await stopServer(bundle);
+    }
+  });
+
   it("ends a blocklisted incoming call as spam_blocked without owner alerts or genuine leads", async () => {
     const { bundle, baseUrl, config } = await startServer();
     try {
@@ -342,6 +422,28 @@ describe("Phase 3 — owner summary, ROI endpoint, and dashboard script", () => 
     }
   });
 
+  it("keeps Safety Redirect ahead of priority escalation in the owner alert header", async () => {
+    const { bundle, config } = await startServer();
+    try {
+      const session = bundle.orchestrator.createSession({
+        callSid: "CA_SAFETY_HEADER",
+        callerPhone: "+447700900816",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+        companyName: config.companyName,
+      });
+      session.record.category = "Safety Redirect";
+      session.record.priorityEscalation = true;
+      session.record.callerSentiment = "urgent";
+      session.record.serviceRequested = "Gas leak";
+      const sent = await bundle.sms.sendOwnerJobCard(session.record);
+      expect(sent.body.startsWith("[SAFETY REDIRECT]")).toBe(true);
+      expect(sent.body).not.toMatch(/^\[PRIORITY\]/);
+    } finally {
+      await stopServer(bundle);
+    }
+  });
+
   it("calculates monthly ROI from genuine calls, spam, bookings, job value, and fee", async () => {
     const { bundle, baseUrl } = await startServer();
     try {
@@ -403,6 +505,9 @@ describe("Phase 3 — owner summary, ROI endpoint, and dashboard script", () => 
       expect(report.estimatedJobValueSavedGbp).toBe(180);
       expect(report.monthlyFeeGbp).toBe(149);
       expect(report.netRoiGbp).toBe(31);
+      expect(report.valuesAreEstimates).toBe(true);
+      expect(report.usedDefaultAverageJobValue).toBe(true);
+      expect(report.usedDefaultMonthlyFee).toBe(true);
 
       const api = await fetch(`${baseUrl}/api/clients/${client.id}/roi?month=${MONTH}`);
       expect(api.status).toBe(200);
@@ -413,6 +518,29 @@ describe("Phase 3 — owner summary, ROI endpoint, and dashboard script", () => 
 
       const missing = await fetch(`${baseUrl}/api/clients/does-not-exist/roi`);
       expect(missing.status).toBe(404);
+
+      const defaulted = await fetch(`${baseUrl}/api/clients`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          companyName: "Default Assumptions Shop",
+          preset: "general-shop",
+          ownerPhone: "07700900126",
+          services: [{ name: "Call out", duration: 60 }],
+        }),
+      }).then((r) => r.json()) as { client: ClientProfile };
+      const defaultClient = bundle.store.getClient(defaulted.client.id)!;
+      const defaultReport = calculateClientRoi({
+        client: defaultClient,
+        calls: [],
+        defaultClientId: DEFAULT_CLIENT_ID,
+        now: NOW,
+        monthKey: MONTH,
+      });
+      expect(defaultReport.usedDefaultAverageJobValue).toBe(true);
+      expect(defaultReport.averageJobValueGbp).toBe(180);
+      expect(defaultReport.usedDefaultMonthlyFee).toBe(true);
+      expect(defaultReport.monthlyFeeGbp).toBe(149);
     } finally {
       await stopServer(bundle);
     }
@@ -436,6 +564,10 @@ describe("Phase 3 — owner summary, ROI endpoint, and dashboard script", () => 
       const html = await fetch(`${baseUrl}/dashboard`).then((r) => r.text());
       expect(html).toContain("Monthly ROI &amp; Jobs Saved");
       expect(html).toContain("Genuine calls answered");
+      expect(html).toContain("figures are estimates");
+      expect(html).toContain("Estimated job value saved");
+      expect(html).toContain("Estimated net ROI");
+      expect(html).toContain("default assumptions of £180 average job value and £149 monthly fee");
       expect(html).toContain("Copy Summary");
       expect(html).toContain("Dry-run alert");
       expect(html).toContain("Under-10-Minute Verbal Shop Script");

@@ -31,14 +31,27 @@ const UNIVERSAL_999_RULE: SafetyRule = {
   alertTag: "LIFE SAFETY REDIRECT (999)",
 };
 
-const SPAM_SALES_PATTERNS: RegExp[] = [
-  /\b(?:seo|search\s+engine\s+optimisation|google\s+ranking|first\s+page\s+of\s+google)\b/i,
-  /\b(?:google\s+(?:listing|my\s+business|business\s+profile)|claim\s+your\s+(?:google\s+)?listing)\b/i,
-  /\b(?:business\s+directory|advertising\s+package|lead\s+generation\s+agency|marketing\s+agency)\b/i,
-  /\b(?:energy\s+broker|card\s+terminal\s+rates|merchant\s+services|solar\s+panel(?:s)?(?:\s+grant|\s+cold\s+call)?)\b/i,
-  /\b(?:ppi|payment\s+protection(?:\s+insurance)?|claim(?:ing)?\s+(?:back\s+)?ppi)\b/i,
+/**
+ * Cold-sales / robocall intent only. Topic words such as "Google listing",
+ * "solar panels", or "marketing agency" are not enough on their own — a genuine
+ * customer may mention those while asking for a quote or repair.
+ */
+const COLD_SALES_INTENT_PATTERNS: RegExp[] = [
+  /\bwe\s+noticed\s+your\s+website\b/i,
+  /\b(?:offer(?:ing)?|sell(?:ing)?|package|promote)\b.{0,50}\b(?:seo|search\s+engine\s+optimisation|google\s+ranking|first\s+page\s+of\s+google)\b/i,
+  /\b(?:seo|search\s+engine\s+optimisation)\s+(?:package|services?|offer)\b/i,
+  /\bfirst\s+page\s+of\s+google\b/i,
+  /\b(?:claim|promote|boost|manage|optimise|optimize)\b.{0,40}\b(?:your\s+)?(?:google\s+)?(?:listing|my\s+business|business\s+profile)\b/i,
+  /\bpromote\s+your\s+business\s+on\s+google\b/i,
+  /\b(?:advertising\s+package|lead\s+generation(?:\s+agency)?|business\s+directory\s+listing)\b/i,
+  /\b(?:calling\s+from|we(?:'re|\s+are)\s+(?:a|an|from))\b.{0,40}\b(?:marketing|seo|lead\s+generation)\s+agency\b.{0,50}\b(?:offer|package|promote|ranking|listing)\b/i,
+  /\bsolar\s+panels?\s+grant\b/i,
+  /\b(?:we\s+can|we\s+offer|free(?:\s+government)?)\b.{0,40}\bsolar\s+panels?\b/i,
+  /\bsolar\s+panels?\b.{0,40}\b(?:grant|government\s+scheme|free\s+installation)\b/i,
+  /\b(?:ppi|payment\s+protection(?:\s+insurance)?)\b.{0,40}\b(?:claim|refund|compensation)\b/i,
+  /\b(?:calling\s+about|claim(?:ing)?\s+(?:back\s+)?)\s*(?:your\s+)?ppi\b/i,
+  /\b(?:energy\s+broker|card\s+terminal\s+rates|merchant\s+services)\b/i,
   /\b(?:press\s+1\s+to\s+speak\s+to\s+an\s+advisor|automated\s+message\s+regarding\s+your\s+business)\b/i,
-  /\b(?:we\s+noticed\s+your\s+website|promote\s+your\s+business\s+on\s+google)\b/i,
 ];
 
 function matchesAny(text: string, patterns: string[]): boolean {
@@ -161,13 +174,15 @@ export function runSafetyTriage(
 }
 
 /**
- * Detects automated robocalls, directory pitches, and cold sales calls.
+ * Detects automated robocalls and cold sales calls where the caller is offering
+ * to sell something. Genuine customers who merely mention Google, solar, or
+ * marketing are not treated as spam.
  */
 export function detectSpamOrSalesCall(utterance: string): {
   isSpam: boolean;
   reason?: string;
 } {
-  for (const rx of SPAM_SALES_PATTERNS) {
+  for (const rx of COLD_SALES_INTENT_PATTERNS) {
     if (rx.test(utterance)) {
       return {
         isSpam: true,

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import { loadConfigFromDisk } from "../src/config/loader.js";
@@ -17,7 +17,11 @@ const FALLBACK_LOOP =
 
 async function startServer(opts: Parameters<typeof createReceptionistServer>[1] = {}) {
   const config = loadConfigFromDisk(configPath);
-  const bundle = createReceptionistServer(config, { dryRun: true, ...opts });
+  const bundle = createReceptionistServer(config, {
+    dryRun: true,
+    nowProvider: () => NOW,
+    ...opts,
+  });
   await new Promise<void>((resolve) => bundle.httpServer.listen(0, "127.0.0.1", resolve));
   const { port } = bundle.httpServer.address() as AddressInfo;
   return { bundle, config, port };
@@ -56,7 +60,13 @@ function turnContext(utterance: string): ClaudeTurnContext {
   };
 }
 
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOW);
+});
+
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 

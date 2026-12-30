@@ -123,18 +123,26 @@ export function renderDashboardHtml(params: {
           .map((roi) => {
             const roiLabel =
               roi.netRoiGbp >= 0
-                ? `£${roi.netRoiGbp} ahead of the monthly fee`
-                : `£${Math.abs(roi.netRoiGbp)} still to recover this month`;
+                ? `estimated £${roi.netRoiGbp} ahead of the monthly fee`
+                : `estimated £${Math.abs(roi.netRoiGbp)} still to recover this month`;
+            const jobValueNote = roi.usedDefaultAverageJobValue
+              ? `Estimate using the default assumption of £${roi.averageJobValueGbp} average job value`
+              : roi.averageJobValueSource === "service_prices"
+                ? `Estimate using this client's service prices (£${roi.averageJobValueGbp} average)`
+                : `Estimate using this client's average job value of £${roi.averageJobValueGbp}`;
+            const feeNote = roi.usedDefaultMonthlyFee
+              ? `Default assumption: £${roi.monthlyFeeGbp} monthly fee`
+              : `Monthly fee £${roi.monthlyFeeGbp}`;
             return `<article class="roi-card">
         <h3>${esc(roi.companyName)}</h3>
-        <p class="muted">Monthly ROI &amp; Jobs Saved · ${esc(roi.monthKey)}</p>
+        <p class="muted">Monthly ROI &amp; Jobs Saved · ${esc(roi.monthKey)} · figures are estimates</p>
         <div class="roi-grid">
           <div><strong>${roi.genuineCallsAnswered}</strong><span>Genuine calls answered</span></div>
           <div><strong>${roi.spamBlocked}</strong><span>Spam blocked</span></div>
           <div><strong>${roi.bookingsCaptured}</strong><span>Bookings captured</span></div>
-          <div><strong>£${roi.estimatedJobValueSavedGbp}</strong><span>Est. job value saved (£${roi.averageJobValueGbp} avg)</span></div>
+          <div><strong>£${roi.estimatedJobValueSavedGbp}</strong><span>Estimated job value saved</span></div>
         </div>
-        <p>Monthly fee £${roi.monthlyFeeGbp} · Net ROI <strong>£${roi.netRoiGbp}</strong> · ${esc(roiLabel)}</p>
+        <p>${esc(jobValueNote)}. ${esc(feeNote)}. Estimated net ROI <strong>£${roi.netRoiGbp}</strong> · ${esc(roiLabel)}</p>
       </article>`;
           })
           .join("");
@@ -309,7 +317,7 @@ export function renderDashboardHtml(params: {
 
     <div class="card">
       <h2>Monthly ROI &amp; Jobs Saved</h2>
-      <p class="muted">A simple monthly report you can text the owner: genuine calls, spam stopped, bookings captured, and estimated job value versus the monthly fee.</p>
+      <p class="muted">A simple monthly report you can text the owner. Job value and net ROI are estimates. If a shop has no average job value or monthly fee saved, the card uses the default assumptions of £180 average job value and £149 monthly fee.</p>
       <div class="client-grid">${roiCards}</div>
     </div>
 

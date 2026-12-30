@@ -191,10 +191,12 @@ export class SmsService {
 
   async sendOwnerJobCard(record: CallRecord, nowMs?: number): Promise<SmsLogEntry> {
     const urgency =
-      record.priorityEscalation || record.callerSentiment === "urgent" || record.callerSentiment === "frustrated"
-        ? "PRIORITY"
-        : record.category === "Safety Redirect"
-          ? "SAFETY REDIRECT"
+      record.category === "Safety Redirect"
+        ? "SAFETY REDIRECT"
+        : record.priorityEscalation ||
+            record.callerSentiment === "urgent" ||
+            record.callerSentiment === "frustrated"
+          ? "PRIORITY"
           : record.category === "Urgent"
             ? "URGENT"
             : "ROUTINE";

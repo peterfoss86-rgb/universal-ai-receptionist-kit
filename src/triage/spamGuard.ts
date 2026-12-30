@@ -69,26 +69,64 @@ export function shouldBlockCaller(params: {
   return { blocked: false };
 }
 
+export type MonthlyFeeSource = "client" | "default";
+export type AverageJobValueSource = "client" | "service_prices" | "default";
+
+export function clientMonthlyFeeDetails(
+  client?: Pick<ClientProfile, "monthlyFeeGbp"> | null
+): { monthlyFeeGbp: number; source: MonthlyFeeSource; usedDefault: boolean } {
+  const fee = client?.monthlyFeeGbp;
+  if (typeof fee === "number" && Number.isFinite(fee) && fee >= 0) {
+    return {
+      monthlyFeeGbp: fee,
+      source: "client",
+      usedDefault: fee === DEFAULT_MONTHLY_FEE_GBP,
+    };
+  }
+  return {
+    monthlyFeeGbp: DEFAULT_MONTHLY_FEE_GBP,
+    source: "default",
+    usedDefault: true,
+  };
+}
+
 export function clientMonthlyFeeGbp(
   client?: Pick<ClientProfile, "monthlyFeeGbp"> | null
 ): number {
-  const fee = client?.monthlyFeeGbp;
-  if (typeof fee === "number" && Number.isFinite(fee) && fee >= 0) return fee;
-  return DEFAULT_MONTHLY_FEE_GBP;
+  return clientMonthlyFeeDetails(client).monthlyFeeGbp;
 }
 
-export function clientAverageJobValueGbp(
+export function clientAverageJobValueDetails(
   client?: Pick<ClientProfile, "averageJobValueGbp" | "config"> | null
-): number {
+): { averageJobValueGbp: number; source: AverageJobValueSource; usedDefault: boolean } {
   const configured = client?.averageJobValueGbp;
   if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
-    return Math.round(configured);
+    const rounded = Math.round(configured);
+    return {
+      averageJobValueGbp: rounded,
+      source: "client",
+      usedDefault: rounded === DEFAULT_AVERAGE_JOB_VALUE_GBP,
+    };
   }
   const priced = (client?.config.services ?? [])
     .map((s) => s.fixedPriceGbp)
     .filter((p): p is number => typeof p === "number" && p > 0);
   if (priced.length > 0) {
-    return Math.round(priced.reduce((sum, p) => sum + p, 0) / priced.length);
+    return {
+      averageJobValueGbp: Math.round(priced.reduce((sum, p) => sum + p, 0) / priced.length),
+      source: "service_prices",
+      usedDefault: false,
+    };
   }
-  return DEFAULT_AVERAGE_JOB_VALUE_GBP;
+  return {
+    averageJobValueGbp: DEFAULT_AVERAGE_JOB_VALUE_GBP,
+    source: "default",
+    usedDefault: true,
+  };
+}
+
+export function clientAverageJobValueGbp(
+  client?: Pick<ClientProfile, "averageJobValueGbp" | "config"> | null
+): number {
+  return clientAverageJobValueDetails(client).averageJobValueGbp;
 }
