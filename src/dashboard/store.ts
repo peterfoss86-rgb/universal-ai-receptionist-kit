@@ -15,16 +15,22 @@ import {
   isSpamCall,
   normaliseSpamBlocklist,
 } from "../triage/spamGuard.js";
+import {
+  STORE_REDIS_KEY,
+  type PersistenceMode,
+  type RedisLikeClient,
+} from "./redisPersistence.js";
+import {
+  readStoreFileSnapshot,
+  snapshotHasData,
+  type StorePersistenceState,
+} from "./storeSnapshot.js";
 
-export interface StorePersistenceState {
-  calls: CallRecord[];
-  spendByMonthGbp: Record<string, number>;
-  spendWarningAlertedMonth: Record<string, boolean>;
-  clients: ClientProfile[];
-  activeDemoClientId: string | null;
-}
+export type { StorePersistenceState };
+export { readStoreFileSnapshot, snapshotHasData };
 
 export const DEFAULT_CLIENT_ID = "default";
+const DEFAULT_REDIS_DEBOUNCE_MS = 75;
 
 export class ReceptionistStore {
   private state: StorePersistenceState = {
@@ -37,37 +43,110 @@ export class ReceptionistStore {
   private readonly filePath?: string;
   private readonly config: ResolvedConfig;
   private readonly onSpendWarning?: (status: SpendStatus) => void;
+  private readonly redisDebounceMs: number;
+  private redis?: RedisLikeClient;
+  private persistenceMode: PersistenceMode = "file";
+  private persistTimer?: ReturnType<typeof setTimeout>;
+  private redisWriteChain: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(
     config: ResolvedConfig,
-    opts: { filePath?: string; onSpendWarning?: (status: SpendStatus) => void } = {}
+    opts: {
+      filePath?: string;
+      onSpendWarning?: (status: SpendStatus) => void;
+      redisDebounceMs?: number;
+    } = {}
   ) {
     this.config = config;
     this.filePath = opts.filePath;
     this.onSpendWarning = opts.onSpendWarning;
+    this.redisDebounceMs = opts.redisDebounceMs ?? DEFAULT_REDIS_DEBOUNCE_MS;
 
-    if (this.filePath && fs.existsSync(this.filePath)) {
+    if (this.filePath) {
+      const loaded = readStoreFileSnapshot(this.filePath);
+      if (loaded) this.applySnapshot(loaded, { writeFile: false });
+    }
+  }
+
+  getPersistenceMode(): PersistenceMode {
+    return this.persistenceMode;
+  }
+
+  hasPersistedData(): boolean {
+    return snapshotHasData(this.state);
+  }
+
+  applySnapshot(loaded: StorePersistenceState, opts: { writeFile?: boolean } = {}): void {
+    this.state = {
+      calls: loaded.calls ?? [],
+      spendByMonthGbp: loaded.spendByMonthGbp ?? {},
+      spendWarningAlertedMonth: loaded.spendWarningAlertedMonth ?? {},
+      clients: Array.isArray(loaded.clients) ? loaded.clients.map((client) => this.withTier(client)) : [],
+      activeDemoClientId: loaded.activeDemoClientId ?? null,
+    };
+    if (opts.writeFile !== false) this.writeFileSnapshot();
+  }
+
+  attachRedis(client: RedisLikeClient): void {
+    this.redis = client;
+    this.persistenceMode = "redis";
+    this.closed = false;
+  }
+
+  async flush(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = undefined;
+    }
+    await this.enqueueRedisWrite();
+  }
+
+  async closePersistence(): Promise<void> {
+    this.closed = true;
+    await this.flush();
+    const client = this.redis;
+    this.redis = undefined;
+    if (client?.quit) {
       try {
-        const loaded = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as StorePersistenceState;
-        this.state = {
-          calls: loaded.calls ?? [],
-          spendByMonthGbp: loaded.spendByMonthGbp ?? {},
-          spendWarningAlertedMonth: loaded.spendWarningAlertedMonth ?? {},
-          clients: Array.isArray(loaded.clients)
-            ? loaded.clients.map((client) => this.withTier(client))
-            : [],
-          activeDemoClientId: loaded.activeDemoClientId ?? null,
-        };
+        await client.quit();
       } catch {
-        // start fresh if corrupted
+        // ignore close errors
       }
     }
   }
 
   private persist(): void {
+    this.writeFileSnapshot();
+    this.scheduleRedisWrite();
+  }
+
+  private writeFileSnapshot(): void {
     if (!this.filePath) return;
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
     fs.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), "utf8");
+  }
+
+  private scheduleRedisWrite(): void {
+    if (!this.redis || this.closed) return;
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.enqueueRedisWrite();
+    }, this.redisDebounceMs);
+  }
+
+  private enqueueRedisWrite(): Promise<void> {
+    this.redisWriteChain = this.redisWriteChain.then(() => this.writeRedisSnapshot()).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`[persistence] Redis write-through failed: ${message}`);
+    });
+    return this.redisWriteChain;
+  }
+
+  private async writeRedisSnapshot(): Promise<void> {
+    if (!this.redis) return;
+    await this.redis.set(STORE_REDIS_KEY, JSON.stringify(this.state));
   }
 
   upsertCall(record: CallRecord): void {

@@ -418,6 +418,7 @@ export function createReceptionistServer(
       company: demo?.config.companyName ?? config.companyName,
       industryPack: demo?.config.industryPack ?? config.pack.packId,
       spend: store.getSpendStatus(nowProvider()),
+      storage: store.getPersistenceMode(),
     });
   });
 
