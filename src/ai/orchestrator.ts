@@ -22,7 +22,12 @@ import type {
   CallRecord,
   ResolvedConfig,
   ServiceOffering,
+  SupportedLanguageCode,
 } from "../types/index.js";
+import { clientExtras } from "../clients/extras.js";
+import { answerFromFaq } from "./faq.js";
+import { detectCallerLanguage } from "./language.js";
+import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
 
 export interface TurnOutcome {
   spokenText: string;
@@ -30,6 +35,7 @@ export interface TurnOutcome {
   triggerWarmTransfer?: boolean;
   handoffData?: Record<string, unknown>;
   latencyMs: number;
+  languageSwitch?: SupportedLanguageCode;
 }
 
 export interface CallSession {
@@ -1056,8 +1062,28 @@ export class ConversationOrchestrator {
 
     session.record.booked = true;
     session.record.bookingId = booked.booking.bookingId;
+    session.record.bookingStartIso = booked.booking.startIso;
+    session.record.bookingEndIso = booked.booking.endIso;
     session.record.serviceRequested = serviceName;
     session.record.category = "Booked";
+    this.store.upsertBooking({ ...booked.booking, clientId: session.record.clientId });
+    await dispatchJobWebhook({
+      config: this.config,
+      record: session.record,
+      event: "booking",
+      dryRun: process.env.DRY_RUN !== "false",
+      onDryRun: (summary, payload) =>
+        this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+    }).catch(() => undefined);
+    const paymentUrl = clientExtras(this.config).stripePaymentLinkUrl;
+    if (paymentUrl) {
+      const paySms = await this.sms.sendSms({
+        to: session.callerPhone,
+        body: `${this.config.companyName}: If you would like to pay a deposit, use this secure link: ${paymentUrl}`,
+        purpose: "payment_link",
+      });
+      session.record.smsSentIds.push(paySms.id);
+    }
 
     const confirmSms = await this.sms.sendBookingConfirmation({
       callerPhone: session.callerPhone,
@@ -1135,7 +1161,18 @@ export class ConversationOrchestrator {
 
     session.record.booked = true;
     session.record.bookingId = moved.booking.bookingId;
+    session.record.bookingStartIso = moved.booking.startIso;
+    session.record.bookingEndIso = moved.booking.endIso;
     session.record.category = "Booked";
+    this.store.upsertBooking({ ...moved.booking, clientId: session.record.clientId });
+    await dispatchJobWebhook({
+      config: this.config,
+      record: session.record,
+      event: "reschedule",
+      dryRun: process.env.DRY_RUN !== "false",
+      onDryRun: (summary, payload) =>
+        this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+    }).catch(() => undefined);
     session.record.extractedFields.preferredDate = targetDate;
     if (opts.preferredTime) {
       session.record.extractedFields.preferredTime = opts.preferredTime;
@@ -1268,6 +1305,36 @@ export class ConversationOrchestrator {
         endCall: true,
         handoffData: { reason: fromBlocklist ? "spam_blocked" : "spam_rejected" },
         latencyMs,
+      };
+    }
+
+    const extras = clientExtras(this.config);
+    if (extras.multilingualEnabled && !session.record.detectedLanguage) {
+      session.record.detectedLanguage = detectCallerLanguage(
+        utterance,
+        extras.allowedLanguages ?? ["en-GB"]
+      );
+    }
+
+    const faqAnswer = answerFromFaq(utterance, extras.faqKnowledge);
+    if (faqAnswer && !/\b(?:book|slot|appointment|how much|price)\b/i.test(utterance)) {
+      const spokenText = faqAnswer;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return {
+        spokenText,
+        endCall: false,
+        latencyMs,
+        languageSwitch:
+          session.record.detectedLanguage && session.record.detectedLanguage !== "en-GB"
+            ? session.record.detectedLanguage
+            : undefined,
       };
     }
 
@@ -1842,6 +1909,17 @@ export class ConversationOrchestrator {
       session.record.category = "Callback Needed";
       session.callbackConfirmed = true;
       session.lastAskedField = null;
+      this.store.upsertCallback({
+        id: `cb_${session.callSid}`,
+        clientId: session.record.clientId ?? "default",
+        callSid: session.callSid,
+        callerPhone: session.callerPhone,
+        callerName: session.record.callerName,
+        reason: session.record.extractedFields.issue ?? "Caller asked for a callback",
+        status: "queued",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
       const callbackSms = await this.sms.sendSms({
         to: session.callerPhone,
         body: `${this.config.companyName}: Thanks ${session.record.callerName}, we have your details and ${this.config.ownerName} will call you back shortly.`,
@@ -2009,6 +2087,14 @@ export class ConversationOrchestrator {
 
     if (!isSpamCall(session.record)) {
       session.record.ownerSummarySms = buildOwnerSummarySms(session.record, this.config);
+      session.record.callSummary =
+        session.record.callSummary ??
+        session.record.ownerSummarySms ??
+        session.record.transcript
+          .filter((turn) => turn.speaker !== "system")
+          .slice(-4)
+          .map((turn) => `${turn.speaker}: ${turn.text}`)
+          .join(" ");
     }
 
     const skipOwnerNotify =
@@ -2020,8 +2106,20 @@ export class ConversationOrchestrator {
         !session.record.priorityEscalation);
 
     if (!isSpamCall(session.record) && session.record.category !== "Out of Area") {
-      const fsmRes = await this.fsm.syncCallJobCard(session.record);
-      session.record.fsmSynced = fsmRes.ok;
+      try {
+        const fsmRes = await this.fsm.syncCallJobCard(session.record);
+        session.record.fsmSynced = fsmRes.ok;
+      } catch {
+        session.record.fsmSynced = false;
+      }
+      await dispatchJobWebhook({
+        config: this.config,
+        record: session.record,
+        event: "call_completed",
+        dryRun: process.env.DRY_RUN !== "false",
+        onDryRun: (summary, payload) =>
+          this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+      }).catch(() => undefined);
     }
 
     if (!skipOwnerNotify) {

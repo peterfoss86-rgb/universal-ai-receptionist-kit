@@ -32,6 +32,8 @@ Fill in:
 - `COMPANY_CONFIG_PATH` pointing to your JSON config file.
 - `DRY_RUN=false` only when you are ready to go live on Twilio (keep `DRY_RUN=true` during offline tests).
 - Optional: `GOOGLE_CALENDAR_ACCESS_TOKEN` or `OUTLOOK_GRAPH_ACCESS_TOKEN`, plus `SERVICEM8_API_KEY` / `JOBBER_ACCESS_TOKEN` (for Tradify, set `fsm.provider` to `"tradify"` and enter your `emailToEnquiryAddress`—Tradify has no public API, so the kit uses Google/Outlook calendar sync + structured email-to-enquiry).
+- Optional calendar Connect buttons: `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_OAUTH_CLIENT_SECRET` and `MICROSOFT_OAUTH_CLIENT_ID` / `MICROSOFT_OAUTH_CLIENT_SECRET`. Add these redirect URIs in the Google and Microsoft app settings: `https://YOUR-DOMAIN/oauth/google/callback` and `https://YOUR-DOMAIN/oauth/microsoft/callback`. If the keys are missing, the dashboard Connect button explains what is needed and the built-in diary is used.
+- Optional Powered Now: `POWEREDNOW_API_KEY`, or paste a per-client key on the client edit form. Until a key is supplied, Powered Now stays in dry-run and only logs the job card.
 - Optional on Render: `REDIS_URL` set to your Key Value **internal** connection string (see Step 4b). Leave it blank for local JSON file storage.
 
 ---
@@ -52,6 +54,23 @@ npm start
 ```
 
 Open `http://localhost:3080/dashboard` to view live calls, add a new client in about a minute, switch the demo number, block spam numbers, copy the owner call summary, check the monthly ROI card, and follow the under-10-minute in-shop walkthrough.
+
+### What you can switch on per client
+
+Every extra is optional on the client edit form. Until you add the matching account keys, the kit logs what it would do and keeps the normal call flow:
+
+- Connect Google Calendar or Outlook, or keep the built-in diary
+- WhatsApp summaries and confirmations, with SMS fallback
+- Call recording with a spoken consent line (off by default) and a 90-day tidy-up
+- Reply in Welsh, Polish, Romanian, Spanish, Punjabi, Urdu or French when you allow those languages
+- FAQ / knowledge box, custom script, and lead questions
+- After-hours or holiday message, missed-call text-back, voicemail fallback
+- Deposit / payment link text, review-request button, callback queue
+- Job webhook for Zapier, plus ServiceM8, Jobber and Powered Now in dry-run
+- Searchable call log with transcripts, recording play links, and CSV export
+- Cancel a booking by texting CANCEL
+
+Zapier: turn on the job webhook, paste your Catch Hook URL, and map the JSON fields (`event`, `callerName`, `callerPhone`, `serviceRequested`, `bookingId`, `booked`).
 
 ---
 

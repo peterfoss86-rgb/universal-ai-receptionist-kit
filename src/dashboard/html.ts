@@ -109,7 +109,19 @@ export function renderDashboardHtml(params: {
         <td>${esc(c.postcode ?? "—")}</td>
         <td>${esc(c.serviceRequested ?? "—")}</td>
         <td>${spamCall ? esc(c.unbookedReason ?? "Spam blocked") : c.booked ? "Booked (" + esc(c.bookingId) + ")" : esc(c.unbookedReason ?? "Follow-up")}</td>
-        <td>${summary}</td>
+        <td>${summary}${c.callSummary ? `<div class="muted">${esc(c.callSummary)}</div>` : ""}${
+                c.recordingUrl && !c.audioPurged
+                  ? `<div><a href="${esc(c.recordingUrl)}">Play recording</a></div>`
+                  : ""
+              }${
+                c.transcript?.length
+                  ? `<details><summary>Transcript</summary><pre>${esc(c.transcript.map((t) => t.speaker + ": " + t.text).join("\n"))}</pre></details>`
+                  : ""
+              }${
+                c.booked
+                  ? `<div class="btn-row"><button type="button" class="btn" data-action="review-request" data-call-sid="${esc(c.callSid)}">Send review request</button></div>`
+                  : ""
+              }</td>
         <td>${photoBadge}</td>
         <td>£${c.estimatedCostGbp.toFixed(2)}</td>
       </tr>`;
@@ -333,7 +345,15 @@ export function renderDashboardHtml(params: {
     </div>
 
     <div class="card">
+      <h2>Callback queue</h2>
+      <p class="muted">Callers who asked for a ring-back, plus voicemails. Mark them done when you have called.</p>
+      <div id="callbackQueue"><p>Open this dashboard after a callback request to see the queue.</p></div>
+    </div>
+
+    <div class="card">
       <h2>Recent Calls (${calls.length})</h2>
+      <p><input id="callSearch" type="text" placeholder="Search calls, transcripts, names or numbers" /></p>
+      <p><a class="btn" href="/api/export/calls.csv">Download call log CSV</a></p>
       <div class="table-wrap">
       <table>
         <thead><tr><th>Category</th><th>Business</th><th>Caller</th><th>Postcode</th><th>Service</th><th>Status</th><th>Owner summary</th><th>Photos</th><th>Est. Cost</th></tr></thead>
@@ -411,6 +431,76 @@ export function renderDashboardHtml(params: {
         <ul id="blockedNumbersList" class="blocked-list"></ul>
         <label for="greeting">Greeting (optional)</label>
         <textarea id="greeting" name="greeting" rows="2" placeholder="Leave blank to use the preset greeting"></textarea>
+        <h3>Optional extras (safe dry-run until you add accounts)</h3>
+        <p class="muted">Leave these off unless you need them. Nothing here can break the normal call flow.</p>
+        <div class="form-grid">
+          <div>
+            <label for="calendarProvider">Diary</label>
+            <select id="calendarProvider">
+              <option value="mock">Built-in diary</option>
+              <option value="google">Google Calendar</option>
+              <option value="outlook">Outlook / Microsoft 365</option>
+            </select>
+          </div>
+          <div>
+            <label for="jobSoftware">Job software / CRM</label>
+            <select id="jobSoftware">
+              <option value="none">None</option>
+              <option value="webhook">Webhook / Zapier</option>
+              <option value="servicem8">ServiceM8</option>
+              <option value="jobber">Jobber</option>
+              <option value="powerednow">Powered Now</option>
+            </select>
+          </div>
+          <div>
+            <label for="jobWebhookUrl">Job webhook URL</label>
+            <input id="jobWebhookUrl" type="text" placeholder="https://hooks.zapier.com/..." />
+          </div>
+          <div>
+            <label for="whatsappSender">WhatsApp sender (optional)</label>
+            <input id="whatsappSender" type="text" placeholder="+447700900900" />
+          </div>
+          <div>
+            <label for="stripePaymentLinkUrl">Deposit / payment link</label>
+            <input id="stripePaymentLinkUrl" type="text" placeholder="https://buy.stripe.com/..." />
+          </div>
+          <div>
+            <label for="reviewUrl">Review link</label>
+            <input id="reviewUrl" type="text" placeholder="https://g.page/r/..." />
+          </div>
+          <div>
+            <label for="transferNumber">Transfer / on-call number</label>
+            <input id="transferNumber" type="text" placeholder="07700 900123" />
+          </div>
+          <div>
+            <label for="allowedLanguages">Languages (comma separated)</label>
+            <input id="allowedLanguages" type="text" placeholder="en-GB, cy-GB, pl-PL, ur-IN" />
+          </div>
+        </div>
+        <label><input type="checkbox" id="whatsappEnabled" /> Send summaries and confirmations by WhatsApp, with SMS fallback</label>
+        <label><input type="checkbox" id="recordingEnabled" /> Record calls (off by default; UK GDPR consent line is spoken)</label>
+        <label for="recordingConsentLine">Recording consent line</label>
+        <textarea id="recordingConsentLine" rows="2" placeholder="This call is recorded so we can confirm your booking..."></textarea>
+        <label><input type="checkbox" id="multilingualEnabled" /> Detect the caller's language and reply in it</label>
+        <label><input type="checkbox" id="afterHoursModeEnabled" /> After-hours / holiday message</label>
+        <label for="afterHoursMessage">After-hours message</label>
+        <textarea id="afterHoursMessage" rows="2"></textarea>
+        <label for="holidayDates">Holiday dates (YYYY-MM-DD, one per line)</label>
+        <textarea id="holidayDates" rows="2"></textarea>
+        <label><input type="checkbox" id="missedCallTextBackEnabled" checked /> Missed-call text-back</label>
+        <label><input type="checkbox" id="voicemailEnabled" /> Voicemail fallback if the AI cannot take the call</label>
+        <label><input type="checkbox" id="jobWebhookEnabled" /> Send a JSON job card to the webhook on booking or cancel</label>
+        <label for="faqKnowledge">FAQ / knowledge box</label>
+        <textarea id="faqKnowledge" rows="4" placeholder="Parking is behind the shop. We take card and bank transfer."></textarea>
+        <label for="customScript">Custom script / playbook</label>
+        <textarea id="customScript" rows="3" placeholder="Always ask whether they are a new or returning customer."></textarea>
+        <label for="qualificationQuestions">Lead qualification questions (one per line)</label>
+        <textarea id="qualificationQuestions" rows="3"></textarea>
+        <div class="btn-row" id="calendarConnectRow">
+          <a class="btn" id="connectGoogleBtn" href="#">Connect Google Calendar</a>
+          <a class="btn" id="connectOutlookBtn" href="#">Connect Outlook</a>
+        </div>
+        <p class="muted" id="calendarHelp">If the connect buttons say the server is not set up, the built-in diary is used until Google or Microsoft app keys are added.</p>
         <label>Services, prices and appointment length</label>
         <div id="servicesBox"></div>
         <button type="button" class="btn" id="addServiceBtn">+ Add another service</button>
@@ -446,6 +536,16 @@ export function renderDashboardHtml(params: {
           <p>When they sign up, add their UK Twilio number on the client card. Copy the 3 webhook links (Voice Incoming, Voice Status, SMS Incoming) and paste them into Twilio — or ask Grok Bot to wire it — then make one test call.</p>
         </div>
       </div>
+      <h3>What this receptionist can do</h3>
+      <ul>
+        <li>Answer in the shop's own greeting, take a booking, and text a confirmation.</li>
+        <li>Connect Google or Outlook so free slots are real, or use the built-in diary.</li>
+        <li>Send WhatsApp if switched on, otherwise SMS. Failed extras never drop the call.</li>
+        <li>Optional call recording with a spoken consent line, summaries, and 90-day tidy-up.</li>
+        <li>Reply in Welsh, Polish, Romanian, Spanish, Punjabi, Urdu or French when allowed.</li>
+        <li>Answer FAQs, take after-hours messages, send a deposit link, and text missed callers back.</li>
+        <li>Transfer to a person, take voicemail, keep a callback queue, and export the call log.</li>
+      </ul>
     </div>
     <div class="card">
       <h2>Under-10-Minute Verbal Shop Script</h2>
@@ -634,6 +734,30 @@ export function renderDashboardHtml(params: {
       document.getElementById("monthlyFeeGbp").value = client && client.monthlyFeeGbp != null ? String(client.monthlyFeeGbp) : "149";
       document.getElementById("averageJobValueGbp").value = client && client.averageJobValueGbp != null ? String(client.averageJobValueGbp) : "";
       document.getElementById("spamGuardEnabled").checked = !client || client.spamGuardEnabled !== false;
+      const extras = (client && client.config && client.config.extras) || {};
+      document.getElementById("calendarProvider").value = (client && client.config.calendar && client.config.calendar.provider) || "mock";
+      document.getElementById("jobSoftware").value = (client && client.config.fsm && client.config.fsm.provider) || "none";
+      document.getElementById("jobWebhookUrl").value = extras.jobWebhookUrl || "";
+      document.getElementById("whatsappSender").value = extras.whatsappSender || "";
+      document.getElementById("stripePaymentLinkUrl").value = extras.stripePaymentLinkUrl || "";
+      document.getElementById("reviewUrl").value = extras.reviewUrl || "";
+      document.getElementById("transferNumber").value = extras.transferNumber || "";
+      document.getElementById("allowedLanguages").value = (extras.allowedLanguages || ["en-GB"]).join(", ");
+      document.getElementById("whatsappEnabled").checked = extras.whatsappEnabled === true;
+      document.getElementById("recordingEnabled").checked = extras.recordingEnabled === true;
+      document.getElementById("recordingConsentLine").value = extras.recordingConsentLine || "";
+      document.getElementById("multilingualEnabled").checked = extras.multilingualEnabled === true;
+      document.getElementById("afterHoursModeEnabled").checked = extras.afterHoursModeEnabled === true;
+      document.getElementById("afterHoursMessage").value = extras.afterHoursMessage || "";
+      document.getElementById("holidayDates").value = (extras.holidayDates || []).join("\\n");
+      document.getElementById("missedCallTextBackEnabled").checked = extras.missedCallTextBackEnabled !== false;
+      document.getElementById("voicemailEnabled").checked = extras.voicemailEnabled === true;
+      document.getElementById("jobWebhookEnabled").checked = extras.jobWebhookEnabled === true;
+      document.getElementById("faqKnowledge").value = extras.faqKnowledge || "";
+      document.getElementById("customScript").value = extras.customScript || "";
+      document.getElementById("qualificationQuestions").value = (extras.qualificationQuestions || []).join("\\n");
+      document.getElementById("connectGoogleBtn").setAttribute("href", client ? "/oauth/google/start?clientId=" + encodeURIComponent(client.id) : "#");
+      document.getElementById("connectOutlookBtn").setAttribute("href", client ? "/oauth/microsoft/start?clientId=" + encodeURIComponent(client.id) : "#");
       const blocked = client && Array.isArray(client.spamBlocklist) ? client.spamBlocklist : [];
       document.getElementById("spamBlocklistText").value = blocked.join("\\n");
       const blockedList = document.getElementById("blockedNumbersList");
@@ -664,6 +788,32 @@ export function renderDashboardHtml(params: {
       state.activeDemoClientId = json.activeDemoClientId || null;
       state.webhooks = json.webhooks || state.webhooks;
       renderClients();
+    }
+
+    async function refreshCallbacks() {
+      const box = document.getElementById("callbackQueue");
+      if (!box) return;
+      try {
+        const res = await fetch("/api/callbacks", { headers: authHeaders() });
+        const json = await res.json();
+        const rows = json.callbacks || [];
+        box.innerHTML = rows.length
+          ? "<ul>" + rows.map((item) => "<li><strong>" + escapeHtml(item.callerName || item.callerPhone) + "</strong> — " + escapeHtml(item.reason) + " (" + escapeHtml(item.status) + ")</li>").join("") + "</ul>"
+          : "<p>No callbacks waiting.</p>";
+      } catch {
+        box.innerHTML = "<p>Could not load the callback queue.</p>";
+      }
+    }
+    refreshCallbacks();
+
+    const callSearch = document.getElementById("callSearch");
+    if (callSearch) {
+      callSearch.addEventListener("input", () => {
+        const q = callSearch.value.toLowerCase();
+        document.querySelectorAll("#tab-calls tbody tr").forEach((row) => {
+          row.style.display = !q || row.textContent.toLowerCase().indexOf(q) >= 0 ? "" : "none";
+        });
+      });
     }
 
     document.getElementById("addClientBtn").addEventListener("click", () => openForm(null));
@@ -698,6 +848,27 @@ export function renderDashboardHtml(params: {
         averageJobValueGbp: document.getElementById("averageJobValueGbp").value,
         spamGuardEnabled: document.getElementById("spamGuardEnabled").checked,
         spamBlocklist: document.getElementById("spamBlocklistText").value,
+        calendarProvider: document.getElementById("calendarProvider").value,
+        jobSoftware: document.getElementById("jobSoftware").value,
+        jobWebhookUrl: document.getElementById("jobWebhookUrl").value,
+        whatsappEnabled: document.getElementById("whatsappEnabled").checked,
+        whatsappSender: document.getElementById("whatsappSender").value,
+        recordingEnabled: document.getElementById("recordingEnabled").checked,
+        recordingConsentLine: document.getElementById("recordingConsentLine").value,
+        multilingualEnabled: document.getElementById("multilingualEnabled").checked,
+        allowedLanguages: document.getElementById("allowedLanguages").value,
+        faqKnowledge: document.getElementById("faqKnowledge").value,
+        afterHoursModeEnabled: document.getElementById("afterHoursModeEnabled").checked,
+        afterHoursMessage: document.getElementById("afterHoursMessage").value,
+        holidayDates: document.getElementById("holidayDates").value,
+        stripePaymentLinkUrl: document.getElementById("stripePaymentLinkUrl").value,
+        missedCallTextBackEnabled: document.getElementById("missedCallTextBackEnabled").checked,
+        reviewUrl: document.getElementById("reviewUrl").value,
+        jobWebhookEnabled: document.getElementById("jobWebhookEnabled").checked,
+        customScript: document.getElementById("customScript").value,
+        qualificationQuestions: document.getElementById("qualificationQuestions").value,
+        transferNumber: document.getElementById("transferNumber").value,
+        voicemailEnabled: document.getElementById("voicemailEnabled").checked,
       };
       setStatus("formStatus", "Saving...");
       const res = await fetch(id ? "/api/clients/" + encodeURIComponent(id) : "/api/clients", {
@@ -797,6 +968,16 @@ export function renderDashboardHtml(params: {
         }
         await refreshClients();
         setStatus("pageStatus", json.client.config.companyName + " is now on Managed AI Receptionist.");
+        return;
+      }
+      if (action === "review-request") {
+        const callSid = btn.dataset.callSid;
+        const res = await fetch("/api/calls/" + encodeURIComponent(callSid || "") + "/review-request", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        const json = await res.json();
+        setStatus("pageStatus", res.ok ? "Review request sent" + (json.dryRun ? " (dry-run)." : ".") : json.error || "Could not send the review request.", !res.ok);
         return;
       }
       if (action === "delete") {

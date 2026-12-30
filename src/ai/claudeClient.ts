@@ -51,6 +51,7 @@ export interface ClaudeTurnContext {
   availableSlots: Array<{ startIso: string; label: string }>;
   /** Full next-7-days availability, labelled with weekday + date. */
   availabilitySummary?: string;
+  detectedLanguage?: string;
 }
 
 const DEFAULT_ANTHROPIC_ENDPOINT = "https://api.anthropic.com/v1/messages";
@@ -449,6 +450,16 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
       : "- Emergency call-out fee: confirmed by owner.",
     "Configured services & exact GBP prices:",
     servicesBlock,
+    config.extras?.faqKnowledge
+      ? `OWNER FAQ / KNOWLEDGE (answer only from this text; never invent policies):\n${config.extras.faqKnowledge}`
+      : "",
+    config.extras?.customScript ? `CUSTOM CALL SCRIPT:\n${config.extras.customScript}` : "",
+    config.extras?.qualificationQuestions?.length
+      ? `LEAD QUALIFICATION QUESTIONS:\n${config.extras.qualificationQuestions.map((q) => `- ${q}`).join("\n")}`
+      : "",
+    config.extras?.multilingualEnabled
+      ? `MULTILINGUAL: Reply in the caller's language when it is on the allow-list (${(config.extras.allowedLanguages ?? ["en-GB"]).join(", ")}). Detected language: ${record.detectedLanguage ?? "en-GB"}.`
+      : "Speak British English.",
     "",
     "POSTCODE COVERAGE:",
     config.postcodeRouting.enabled

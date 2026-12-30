@@ -24,9 +24,25 @@ import {
   buildPressOneResultTwiml,
   buildPressOneWhisperTwiml,
   buildSpamBlockedTwiml,
+  buildVoicemailTwiml,
   buildWarmTransferDecisionTwiml,
   buildWarmTransferWhisperTwiml,
 } from "./twiml.js";
+import {
+  buildGoogleAuthUrl,
+  buildMicrosoftAuthUrl,
+  connectionFromTokens,
+  exchangeGoogleCode,
+  exchangeMicrosoftCode,
+  googleOAuthConfig,
+  microsoftOAuthConfig,
+  newOAuthState,
+  oauthRedirectUri,
+  oauthSetupMessage,
+} from "../integrations/oauth.js";
+import { callLogToCsv, callMatchesSearch } from "../dashboard/csvExport.js";
+import { clientExtras, missedCallTextBackEnabled } from "../clients/extras.js";
+import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
 import type {
   ClientProfile,
   CompanyConfig,
@@ -371,6 +387,9 @@ export function createReceptionistServer(
     "/api/claude",
     "/api/clients",
     "/api/calls",
+    "/api/callbacks",
+    "/api/reminders",
+    "/api/export",
   ];
   const isAdminPath = (p: string) =>
     adminPaths.some((base) => p === base || p.startsWith(base + "/"));
@@ -652,6 +671,11 @@ export function createReceptionistServer(
       });
     }
 
+    if (clientExtras(runtime.config).voicemailEnabled) {
+      res.type("text/xml").send(buildVoicemailTwiml(runtime.config));
+      return;
+    }
+
     res.type("text/xml").send(buildFailoverVoiceTwiml(runtime.config));
   });
 
@@ -661,9 +685,62 @@ export function createReceptionistServer(
     const callStatus = String(req.body?.CallStatus ?? "");
     const callerPhone = req.body?.From ? String(req.body.From) : undefined;
     if ((callStatus === "failed" || callStatus === "busy" || callStatus === "no-answer") && callerPhone) {
-      await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      if (missedCallTextBackEnabled(runtime.config)) {
+        await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
+      }
     }
     res.status(204).end();
+  });
+
+  app.post("/twilio/voice/recording", (req, res) => {
+    const callSid = String(req.body?.CallSid ?? "");
+    const recordingUrl = req.body?.RecordingUrl ? String(req.body.RecordingUrl) : undefined;
+    const recordingSid = req.body?.RecordingSid ? String(req.body.RecordingSid) : undefined;
+    const existing = callSid ? store.getCall(callSid) : undefined;
+    if (existing) {
+      existing.recordingUrl = recordingUrl ?? existing.recordingUrl;
+      existing.recordingSid = recordingSid ?? existing.recordingSid;
+      store.upsertCall(existing);
+    }
+    res.status(204).end();
+  });
+
+  app.post("/twilio/voice/voicemail", (req, res) => {
+    const runtime = runtimeFromRequest(req);
+    const callSid = String(req.body?.CallSid ?? `CA_vm_${Date.now()}`);
+    const callerPhone = String(req.body?.From ?? "");
+    const recordingUrl = req.body?.RecordingUrl ? String(req.body.RecordingUrl) : undefined;
+    store.upsertCall({
+      callSid,
+      callerPhone,
+      clientId: runtime.clientId,
+      companyName: runtime.companyName,
+      startedAt: nowProvider().toISOString(),
+      endedAt: nowProvider().toISOString(),
+      durationSeconds: Number(req.body?.RecordingDuration ?? 0),
+      category: "Callback Needed",
+      safetyAlerts: [],
+      extractedFields: {},
+      booked: false,
+      unbookedReason: "Voicemail left",
+      recordingUrl,
+      voicemailUrl: recordingUrl,
+      transcript: [],
+      smsSentIds: [],
+      fsmSynced: false,
+      estimatedCostGbp: 0,
+    });
+    store.upsertCallback({
+      id: `cb_${callSid}`,
+      clientId: runtime.clientId,
+      callSid,
+      callerPhone,
+      reason: "Voicemail left",
+      status: "queued",
+      createdAt: nowProvider().toISOString(),
+      updatedAt: nowProvider().toISOString(),
+    });
+    res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
   });
 
   // 7. Inbound SMS Webhook — "On the Tools" Override Commands (ON / OFF / AI ON 1H / BUSY 2H)
@@ -683,6 +760,44 @@ export function createReceptionistServer(
         channel: "sms",
       });
       res.json({ accepted: false, spamBlocked: true, reason: spam.reason ?? "spam_blocked" });
+      return;
+    }
+    const upper = body.trim().toUpperCase();
+    if (upper === "CANCEL" || upper.startsWith("CANCEL ")) {
+      const booking = store.findActiveBookingForCaller(from, runtime.clientId);
+      if (booking) {
+        await runtime.calendar.cancelBooking(booking.bookingId);
+        store.upsertBooking({ ...booking, status: "cancelled" });
+        const call = store.listCalls().find((c) => c.bookingId === booking.bookingId);
+        if (call) {
+          call.booked = false;
+          call.unbookedReason = "Cancelled by text";
+          store.upsertCall(call);
+          await dispatchJobWebhook({
+            config: runtime.config,
+            record: call,
+            event: "cancel",
+            dryRun: process.env.DRY_RUN !== "false",
+            onDryRun: (summary, payload) =>
+              store.logIntegration({ clientId: runtime.clientId, kind: "webhook", summary, payload }),
+          });
+        }
+        await runtime.sms.sendSms({
+          to: from,
+          body: `${runtime.config.companyName}: Your booking has been cancelled. Reply if you would like a new time.`,
+          purpose: "caller_confirmation",
+        });
+        res.json({ accepted: true, cancelled: true, bookingId: booking.bookingId });
+        return;
+      }
+    }
+    if (upper.startsWith("RESCHEDULE") || upper.startsWith("MOVE ")) {
+      await runtime.sms.sendSms({
+        to: from,
+        body: `${runtime.config.companyName}: Reply with the new day and time you prefer, or call us and we will move the booking.`,
+        purpose: "caller_callback",
+      });
+      res.json({ accepted: true, reschedulePrompt: true });
       return;
     }
     const result = modeManager.handleSmsOverrideCommand(
@@ -942,6 +1057,20 @@ export function createReceptionistServer(
       ? (req.body as Record<string, unknown>)
       : {};
 
+  const saveSecretsFromBody = (clientId: string, body: Record<string, unknown>) => {
+    const next: { servicem8ApiKey?: string; jobberAccessToken?: string; poweredNowApiKey?: string } = {};
+    if (typeof body.servicem8ApiKey === "string" && body.servicem8ApiKey.trim()) {
+      next.servicem8ApiKey = body.servicem8ApiKey.trim();
+    }
+    if (typeof body.jobberAccessToken === "string" && body.jobberAccessToken.trim()) {
+      next.jobberAccessToken = body.jobberAccessToken.trim();
+    }
+    if (typeof body.poweredNowApiKey === "string" && body.poweredNowApiKey.trim()) {
+      next.poweredNowApiKey = body.poweredNowApiKey.trim();
+    }
+    if (Object.keys(next).length > 0) store.saveClientSecrets(clientId, next);
+  };
+
   const sendClientError = (res: Response, err: unknown) => {
     if (err instanceof ClientValidationError) {
       res.status(400).json({ error: err.message });
@@ -978,6 +1107,14 @@ export function createReceptionistServer(
         services: p.services,
       })),
       webhooks: webhookUrls(origin),
+      calendar: store.listClients().map((client) => ({
+        clientId: client.id,
+        connected: Boolean(store.getCalendarConnection(client.id)),
+        provider: store.getCalendarConnection(client.id)?.provider ?? client.config.calendar.provider,
+        googleReady: Boolean(googleOAuthConfig()),
+        outlookReady: Boolean(microsoftOAuthConfig()),
+        secrets: store.clientSecretFlags(client.id),
+      })),
     });
   });
 
@@ -1009,6 +1146,7 @@ export function createReceptionistServer(
         body
       );
       store.upsertClient(profile);
+      saveSecretsFromBody(profile.id, body);
       invalidateRuntime(profile.id);
       res.status(201).json({ client: profile });
     } catch (err) {
@@ -1050,6 +1188,7 @@ export function createReceptionistServer(
         existing
       );
       store.upsertClient(updated);
+      saveSecretsFromBody(updated.id, body);
       invalidateRuntime(updated.id);
       res.json({ client: updated });
     } catch (err) {
@@ -1169,8 +1308,152 @@ export function createReceptionistServer(
   // 11. Dashboard & Compliance APIs (SAR Export/Delete, 90-day Retention Purge, Spend Status)
   app.get("/api/calls", (req, res) => {
     const category = req.query.category ? String(req.query.category) : undefined;
-    res.json({ calls: store.listCalls(category) });
+    const q = req.query.q ? String(req.query.q) : "";
+    res.json({ calls: store.listCalls(category).filter((call) => callMatchesSearch(call, q)) });
   });
+
+  app.get("/api/export/calls.csv", (_req, res) => {
+    res.type("text/csv").send(callLogToCsv(store.listCalls()));
+  });
+
+  app.get("/api/callbacks", (_req, res) => {
+    res.json({ callbacks: store.listCallbackQueue() });
+  });
+
+  app.post("/api/callbacks/:id", (req, res) => {
+    const item = store.listCallbackQueue().find((row) => row.id === String(req.params.id ?? ""));
+    if (!item) {
+      res.status(404).json({ error: "That callback could not be found." });
+      return;
+    }
+    const body = clientBody(req);
+    const updated = store.upsertCallback({
+      ...item,
+      status: body.status === "done" || body.status === "scheduled" || body.status === "cancelled" ? body.status : item.status,
+      scheduledFor: typeof body.scheduledFor === "string" ? body.scheduledFor : item.scheduledFor,
+      updatedAt: nowProvider().toISOString(),
+    });
+    res.json({ callback: updated });
+  });
+
+  app.post("/api/calls/:callSid/review-request", async (req, res) => {
+    const call = store.getCall(String(req.params.callSid ?? ""));
+    if (!call) {
+      res.status(404).json({ error: "That call could not be found." });
+      return;
+    }
+    const runtime = runtimeFromCallSid(call.callSid);
+    const extras = clientExtras(runtime.config);
+    const reviewUrl = extras.reviewUrl || extras.stripePaymentLinkUrl || `${runtime.config.publicBaseUrl}/dashboard`;
+    const template = extras.reviewRequestMessage || "{{companyName}}: Thanks for choosing us. If you have a moment, a short review would really help: {{reviewUrl}}";
+    const body = template.replace("{{companyName}}", runtime.config.companyName).replace("{{reviewUrl}}", reviewUrl);
+    const sent = await runtime.sms.sendSms({
+      to: call.callerPhone,
+      body,
+      purpose: "review_request",
+    });
+    call.smsSentIds = [...(call.smsSentIds ?? []), sent.id];
+    store.upsertCall(call);
+    res.json({ ok: true, dryRun: sent.dryRun, channel: sent.channel ?? "sms" });
+  });
+
+  app.post("/api/reminders/run", async (_req, res) => {
+    const now = nowProvider().getTime();
+    let sentCount = 0;
+    for (const call of store.listCalls()) {
+      if (!call.booked || call.reminderSent || !call.bookingStartIso) continue;
+      const runtime = runtimeFromCallSid(call.callSid);
+      const hours = clientExtras(runtime.config).reminderHoursBefore ?? 24;
+      const start = Date.parse(call.bookingStartIso);
+      if (Number.isNaN(start) || start - now > hours * 3600_000 || start < now) continue;
+      const sent = await runtime.sms.sendSms({
+        to: call.callerPhone,
+        body: `${runtime.config.companyName}: Reminder — your ${call.serviceRequested ?? "appointment"} is booked for ${call.bookingStartIso.slice(0, 16).replace("T", " ")}. Reply CANCEL to cancel.`,
+        purpose: "caller_confirmation",
+      });
+      call.reminderSent = true;
+      call.smsSentIds = [...(call.smsSentIds ?? []), sent.id];
+      store.upsertCall(call);
+      sentCount += 1;
+    }
+    res.json({ ok: true, sentCount });
+  });
+
+  const oauthStart = (provider: "google" | "outlook") => (req: Request, res: Response) => {
+    const clientId = String(req.query.clientId ?? "");
+    const client = store.getClient(clientId);
+    if (!client) {
+      res.status(404).type("text/html").send("<p>Save the client first, then connect the calendar.</p>");
+      return;
+    }
+    const oauth = provider === "google" ? googleOAuthConfig() : microsoftOAuthConfig();
+    if (!oauth) {
+      res.type("text/html").send(`<p>${oauthSetupMessage(provider)}</p>`);
+      return;
+    }
+    const state = newOAuthState();
+    store.saveOAuthPending({
+      state,
+      clientId,
+      provider,
+      createdAt: nowProvider().toISOString(),
+    });
+    const redirectUri = oauthRedirectUri(requestOrigin(req, config.publicBaseUrl), provider);
+    const url =
+      provider === "google"
+        ? buildGoogleAuthUrl({ clientId: oauth.clientId, redirectUri, state })
+        : buildMicrosoftAuthUrl({ clientId: oauth.clientId, redirectUri, state });
+    res.redirect(url);
+  };
+
+  const oauthCallback = (provider: "google" | "outlook") => async (req: Request, res: Response) => {
+    const code = typeof req.query.code === "string" ? req.query.code : "";
+    const state = typeof req.query.state === "string" ? req.query.state : "";
+    const pending = store.takeOAuthPending(state);
+    if (!pending || pending.provider !== provider || !code) {
+      res.status(400).type("text/html").send("<p>Calendar connection could not be completed. Please try again from the dashboard.</p>");
+      return;
+    }
+    const oauth = provider === "google" ? googleOAuthConfig() : microsoftOAuthConfig();
+    if (!oauth) {
+      res.type("text/html").send(`<p>${oauthSetupMessage(provider)}</p>`);
+      return;
+    }
+    try {
+      const redirectUri = oauthRedirectUri(requestOrigin(req, config.publicBaseUrl), provider);
+      const tokens =
+        provider === "google"
+          ? await exchangeGoogleCode({ code, redirectUri, config: oauth })
+          : await exchangeMicrosoftCode({ code, redirectUri, config: oauth });
+      const client = store.getClient(pending.clientId);
+      const connection = connectionFromTokens({
+        clientId: pending.clientId,
+        provider,
+        calendarId: client?.config.calendar.calendarId || "primary",
+        tokens,
+      });
+      if (!connection) {
+        res.status(400).type("text/html").send("<p>The calendar provider did not return a refresh token. Please reconnect and allow offline access.</p>");
+        return;
+      }
+      store.saveCalendarConnection(connection);
+      if (client) {
+        client.config.calendar.provider = provider;
+        client.updatedAt = nowProvider().toISOString();
+        store.upsertClient(client);
+        invalidateRuntime(client.id);
+      }
+      res.type("text/html").send("<p>Calendar connected. You can close this tab and return to the dashboard.</p>");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Calendar connection failed";
+      res.status(400).type("text/html").send(`<p>${message}</p>`);
+    }
+  };
+
+  app.get("/oauth/google/start", oauthStart("google"));
+  app.get("/oauth/microsoft/start", oauthStart("outlook"));
+  app.get("/oauth/google/callback", oauthCallback("google"));
+  app.get("/oauth/microsoft/callback", oauthCallback("outlook"));
 
   app.get("/api/unbooked-leads", (_req, res) => {
     res.json({ leads: store.getUnbookedLeads() });

@@ -9,6 +9,12 @@ import type {
 } from "../types/index.js";
 import { normaliseUkPhoneToE164 } from "./phone.js";
 import { defaultPreset, findPreset, type TradePreset } from "./presets.js";
+import {
+  asBool,
+  parseHolidayDates,
+  parseLanguageList,
+} from "./extras.js";
+import type { ClientExtras } from "../types/index.js";
 
 export interface SimpleServiceInput {
   name?: unknown;
@@ -33,6 +39,34 @@ export interface SimpleClientInput {
   services?: unknown;
   twilioNumber?: unknown;
   productTier?: unknown;
+  calendarProvider?: unknown;
+  extras?: unknown;
+  whatsappEnabled?: unknown;
+  whatsappSender?: unknown;
+  recordingEnabled?: unknown;
+  recordingConsentLine?: unknown;
+  recordingRetentionDays?: unknown;
+  multilingualEnabled?: unknown;
+  allowedLanguages?: unknown;
+  faqKnowledge?: unknown;
+  afterHoursModeEnabled?: unknown;
+  afterHoursMessage?: unknown;
+  holidayDates?: unknown;
+  stripePaymentLinkUrl?: unknown;
+  missedCallTextBackEnabled?: unknown;
+  reviewRequestMessage?: unknown;
+  reviewUrl?: unknown;
+  jobWebhookEnabled?: unknown;
+  jobWebhookUrl?: unknown;
+  jobSoftware?: unknown;
+  customScript?: unknown;
+  qualificationQuestions?: unknown;
+  transferEnabled?: unknown;
+  transferNumber?: unknown;
+  onCallNumber?: unknown;
+  voicemailEnabled?: unknown;
+  reminderHoursBefore?: unknown;
+  staffDiaries?: unknown;
 }
 
 export class ClientValidationError extends Error {
@@ -317,14 +351,22 @@ export function hydrateCompanyConfig(params: {
         existing?.postcodeRouting.outOfAreaMessage ||
         `I'm sorry, we don't cover ${areaLabel} from that postcode at the moment. I can take your details in case we expand nearby.`,
     },
-    calendar: existing?.calendar ?? {
-      provider: "mock",
-      calendarId: "primary",
-      travelBufferMinutes: 15,
-      maxJobsPerDay: 8,
-      defaultSlotMinutes: 30,
+    calendar: {
+      ...(existing?.calendar ?? {
+        provider: "mock" as const,
+        calendarId: "primary",
+        travelBufferMinutes: 15,
+        maxJobsPerDay: 8,
+        defaultSlotMinutes: 30,
+      }),
+      provider: parseCalendarProvider(input.calendarProvider, existing?.calendar.provider ?? "mock"),
     },
-    fsm: existing?.fsm ?? { provider: "none" },
+    fsm: {
+      ...(existing?.fsm ?? { provider: "none" as const }),
+      provider: parseJobSoftware(input.jobSoftware, existing?.fsm.provider ?? "none"),
+      webhookUrl: asTrimmed(input.jobWebhookUrl) || existing?.fsm.webhookUrl,
+    },
+    extras: hydrateExtras(input, existing?.extras),
     smsTemplates: existing?.smsTemplates ?? template.smsTemplates ?? defaultSmsTemplates(),
     smsRepeatGuardMinutes: existing?.smsRepeatGuardMinutes ?? template.smsRepeatGuardMinutes ?? 120,
     retention: existing?.retention ?? template.retention,
@@ -340,6 +382,75 @@ export function hydrateCompanyConfig(params: {
       "Those details could not be saved. Please check the business name, owner mobile, opening hours, and services."
     );
   }
+}
+
+function parseCalendarProvider(
+  raw: unknown,
+  fallback: CompanyConfig["calendar"]["provider"]
+): CompanyConfig["calendar"]["provider"] {
+  const value = asTrimmed(raw).toLowerCase();
+  if (value === "google" || value === "outlook" || value === "mock") return value;
+  return fallback;
+}
+
+function parseJobSoftware(
+  raw: unknown,
+  fallback: CompanyConfig["fsm"]["provider"]
+): CompanyConfig["fsm"]["provider"] {
+  const value = asTrimmed(raw).toLowerCase();
+  if (
+    value === "servicem8" ||
+    value === "jobber" ||
+    value === "tradify" ||
+    value === "powerednow" ||
+    value === "webhook" ||
+    value === "none"
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): ClientExtras {
+  const questionsRaw = input.qualificationQuestions ?? existing?.qualificationQuestions;
+  const questions = Array.isArray(questionsRaw)
+    ? questionsRaw.map((q) => String(q).trim()).filter(Boolean)
+    : asTrimmed(questionsRaw)
+        .split(/\n+/)
+        .map((q) => q.trim())
+        .filter(Boolean);
+
+  return {
+    whatsappEnabled: asBool(input.whatsappEnabled, existing?.whatsappEnabled === true),
+    whatsappSender: asTrimmed(input.whatsappSender) || existing?.whatsappSender,
+    recordingEnabled: asBool(input.recordingEnabled, existing?.recordingEnabled === true),
+    recordingConsentLine: asTrimmed(input.recordingConsentLine) || existing?.recordingConsentLine,
+    recordingRetentionDays:
+      Number(input.recordingRetentionDays ?? existing?.recordingRetentionDays ?? 90) || 90,
+    multilingualEnabled: asBool(input.multilingualEnabled, existing?.multilingualEnabled === true),
+    allowedLanguages: parseLanguageList(input.allowedLanguages ?? existing?.allowedLanguages),
+    faqKnowledge: asTrimmed(input.faqKnowledge) || existing?.faqKnowledge,
+    afterHoursModeEnabled: asBool(input.afterHoursModeEnabled, existing?.afterHoursModeEnabled === true),
+    afterHoursMessage: asTrimmed(input.afterHoursMessage) || existing?.afterHoursMessage,
+    holidayDates: parseHolidayDates(input.holidayDates ?? existing?.holidayDates),
+    stripePaymentLinkUrl: asTrimmed(input.stripePaymentLinkUrl) || existing?.stripePaymentLinkUrl,
+    missedCallTextBackEnabled: asBool(
+      input.missedCallTextBackEnabled,
+      existing?.missedCallTextBackEnabled !== false
+    ),
+    reviewRequestMessage: asTrimmed(input.reviewRequestMessage) || existing?.reviewRequestMessage,
+    reviewUrl: asTrimmed(input.reviewUrl) || existing?.reviewUrl,
+    jobWebhookEnabled: asBool(input.jobWebhookEnabled, existing?.jobWebhookEnabled === true),
+    jobWebhookUrl: asTrimmed(input.jobWebhookUrl) || existing?.jobWebhookUrl,
+    customScript: asTrimmed(input.customScript) || existing?.customScript,
+    qualificationQuestions: questions,
+    transferEnabled: asBool(input.transferEnabled, existing?.transferEnabled !== false),
+    transferNumber: asTrimmed(input.transferNumber) || existing?.transferNumber,
+    onCallNumber: asTrimmed(input.onCallNumber) || existing?.onCallNumber,
+    voicemailEnabled: asBool(input.voicemailEnabled, existing?.voicemailEnabled === true),
+    reminderHoursBefore: Number(input.reminderHoursBefore ?? existing?.reminderHoursBefore ?? 24) || 24,
+    staffDiaries: existing?.staffDiaries,
+  };
 }
 
 export function resolveClientConfig(
