@@ -32,6 +32,7 @@ Fill in:
 - `COMPANY_CONFIG_PATH` pointing to your JSON config file.
 - `DRY_RUN=false` only when you are ready to go live on Twilio (keep `DRY_RUN=true` during offline tests).
 - Optional: `GOOGLE_CALENDAR_ACCESS_TOKEN` or `OUTLOOK_GRAPH_ACCESS_TOKEN`, plus `SERVICEM8_API_KEY` / `JOBBER_ACCESS_TOKEN` (for Tradify, set `fsm.provider` to `"tradify"` and enter your `emailToEnquiryAddress`—Tradify has no public API, so the kit uses Google/Outlook calendar sync + structured email-to-enquiry).
+- Optional on Render: `REDIS_URL` set to your Key Value **internal** connection string (see Step 4b). Leave it blank for local JSON file storage.
 
 ---
 
@@ -64,6 +65,31 @@ Open `http://localhost:3080/dashboard` to view live calls, add a new client in a
    - **Call status changes (HTTP POST):** `https://YOUR-DOMAIN/twilio/voice/status`
    - **A message comes in (Webhook, HTTP POST):** `https://YOUR-DOMAIN/twilio/sms/incoming` *(enables `ON`, `OFF`, `AI ON 1H`, `BUSY 2H` SMS overrides from your mobile)*
 4. Place live test calls to your dedicated test number to verify UK voice naturalness, turn latency, barge-in, safety redirects, calendar booking, and SMS failover before pointing your main number or conditional call forwarding at it.
+
+---
+
+## Step 4b: Keep Client Data Across Render Deploys (Key Value / Redis)
+
+Render web services have an **ephemeral filesystem**. If the live service stores everything in `STORE_FILE_PATH=/tmp/receptionist-store.json`, every deploy, restart, or free-plan spin-down wipes client profiles, the demo-client selection, call history, bookings, and ROI history.
+
+Leave `REDIS_URL` unset for local development and tests—the kit keeps using the JSON file store. On Render, attach a Redis-compatible **Key Value** instance so the snapshot survives web-service deploys:
+
+1. Open the [Render Dashboard](https://dashboard.render.com) and click **New > Key Value** (or go to [dashboard.render.com/new/redis](https://dashboard.render.com/new/redis)).
+2. Give it a name such as `receptionist-store`.
+3. Choose the **same region** as the receptionist web service. Internal connections only work when both are in the same workspace and region.
+4. Set **Maxmemory Policy** to `noeviction` so client records are never dropped to free memory.
+5. Choose the **Free** compute plan if you want to start without cost, then click **Create Key Value**. Wait until the instance status is **Available**.
+6. Open the Key Value instance, click **Connect**, and copy the **Internal** URL (it looks like `redis://red-xxxxxxxxxxxxxxxxxxxx:6379`). Do **not** use the external URL from the web service.
+7. Open the receptionist **web service** → **Environment**, add:
+   - Key: `REDIS_URL`
+   - Value: the internal connection string from step 6  
+   (`KEY_VALUE_URL` is accepted as an alias if `REDIS_URL` is unset.)
+8. Save and redeploy the web service.
+9. Open `https://YOUR-SERVICE.onrender.com/health` and confirm `"storage":"redis"`. `"storage":"file"` means Redis was not configured or was unreachable at startup, so the kit fell back to the JSON file.
+
+On first boot, if Redis is empty and the JSON file still has data, the kit copies that snapshot into Redis under the key `uark:store:v1`. After that, every client, call, booking, and spend change is written through to Redis, and the process flushes again on shutdown.
+
+**Free Key Value limits:** a free instance keeps data while the **web service** deploys or spins down, which is the failure that currently wipes `/tmp`. Free Key Value is in-memory only, so data is lost if the **Key Value instance itself** restarts, undergoes maintenance, or is upgraded. A workspace can have only one free Key Value instance. For disk-backed persistence across Key Value restarts, upgrade that instance to a paid plan and keep **Journal + Snapshot** enabled.
 
 ---
 
