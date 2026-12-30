@@ -183,7 +183,7 @@ export function renderDashboardHtml(params: {
             const goLiveHtml = renderGoLiveHtml({
               client,
               steps: buildGoLiveChecklist({ client, calls }),
-              guide: buildForwardingGuide(goLiveNumber.startsWith("+") ? goLiveNumber : `+44${goLiveNumber.replace(/\D/g, "").replace(/^0/, "")}`),
+              guide: buildForwardingGuide(goLiveNumber.startsWith("+") ? goLiveNumber : `+44${goLiveNumber.replace(/\D/g, "").replace(/^0/, "")}`, 20),
             });
             return `<article class="client-card" data-client-id="${esc(client.id)}">
         <div class="client-card-top">
@@ -242,7 +242,7 @@ export function renderDashboardHtml(params: {
     goLive: clients.map((client) => ({
       clientId: client.id,
       steps: buildGoLiveChecklist({ client, calls }),
-      forwarding: buildForwardingGuide(client.twilioNumber || "+447427135413"),
+      forwarding: buildForwardingGuide(client.twilioNumber || "+447427135413", 20),
     })),
   }).replace(/</g, "\\u003c");
 
@@ -286,7 +286,7 @@ export function renderDashboardHtml(params: {
     .tab-panel.active { display: block; }
     .muted { color: #4a5568; }
     .btn-row, .webhook-row, .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
-    .btn, .preset-btn { border: 0; border-radius: 8px; padding: 10px 12px; font-size: 14px; font-weight: 600; cursor: pointer; background: #edf2f7; }
+    .btn, .preset-btn { border: 0; border-radius: 8px; padding: 10px 12px; font-size: 14px; font-weight: 600; cursor: pointer; background: #edf2f7; display: inline-flex; align-items: center; justify-content: center; }
     .btn-primary { background: #2b6cb0; color: #fff; }
     .btn-live { background: #276749; color: #fff; }
     .btn-danger { background: #c53030; color: #fff; }
@@ -309,7 +309,7 @@ export function renderDashboardHtml(params: {
     .steps { display: grid; gap: 14px; }
     .step { border-left: 4px solid #2b6cb0; padding: 4px 0 4px 14px; }
     .banner { background: #ebf8ff; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
-    #formStatus, #pageStatus { margin-top: 10px; font-weight: 600; }
+    #formStatus, #pageStatus { margin-top: 10px; font-weight: 600; overflow-wrap: anywhere; }
     @media (max-width: 720px) {
       .service-row { grid-template-columns: 1fr; }
       .btn, .preset-btn, .tab-btn { min-height: 44px; }
@@ -841,7 +841,7 @@ export function renderDashboardHtml(params: {
       document.getElementById("ringFirstSeconds").value = extras.ringFirstSeconds != null ? String(extras.ringFirstSeconds) : "20";
       document.getElementById("ringTone").value = extras.ringTone || "uk";
       document.getElementById("humanHandoverEnabled").checked = extras.humanHandoverEnabled !== false;
-      document.getElementById("handoverNumbers").value = (extras.handoverNumbers || []).join("\n");
+      document.getElementById("handoverNumbers").value = (extras.handoverNumbers || []).join("\\n");
       document.getElementById("handoverTimeoutSeconds").value = extras.handoverTimeoutSeconds != null ? String(extras.handoverTimeoutSeconds) : "20";
       document.getElementById("afterHoursHandover").value = extras.afterHoursHandover || "message";
       document.getElementById("jobWebhookEnabled").checked = extras.jobWebhookEnabled === true;

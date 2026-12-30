@@ -1306,7 +1306,7 @@ export function createReceptionistServer(
           calls: store.listCalls(),
           calendarConnected: Boolean(store.getCalendarConnection(client.id)),
         }),
-        forwarding: buildForwardingGuide(client.twilioNumber || sharedDemoNumber, client.config.overflowRingSeconds || 20),
+        forwarding: buildForwardingGuide(client.twilioNumber || sharedDemoNumber, 20),
       })),
       calendar: store.listClients().map((client) => ({
         clientId: client.id,
@@ -1575,7 +1575,7 @@ export function createReceptionistServer(
       res.status(404).json({ error: "That client could not be found." });
       return;
     }
-    const number = client.twilioNumber || sharedDemoNumber;
+      const number = client.twilioNumber || sharedDemoNumber;
     const steps = buildGoLiveChecklist({
       client,
       calls: store.listCalls(),
@@ -1584,7 +1584,7 @@ export function createReceptionistServer(
     res.json({
       clientId: client.id,
       steps,
-      forwarding: buildForwardingGuide(number, client.config.overflowRingSeconds || 20),
+      forwarding: buildForwardingGuide(number, 20),
     });
   });
 
@@ -1658,9 +1658,9 @@ export function createReceptionistServer(
       calendarConnected: Boolean(store.getCalendarConnection(client.id)),
     });
     const html = `<!doctype html><html lang="en-GB"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escHtml(client.config.companyName)} setup</title>
-      <style>body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f5f7fa;color:#1a202c} .golive-card{background:#fff;border-radius:12px;padding:16px} .golive-list{padding-left:18px} .forward-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;border-top:1px solid #e2e8f0;padding:12px 0} .btn{display:inline-block;padding:12px 14px;border-radius:8px;background:#edf2f7;text-decoration:none;color:#1a202c;font-weight:600;border:0} .btn-primary{background:#2b6cb0;color:#fff} .btn-copy{background:#2c5282;color:#fff} code{font-size:16px} @media(max-width:720px){body{padding:12px} .btn{width:100%;text-align:center;box-sizing:border-box}}</style></head><body>
+      <style>body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#f5f7fa;color:#1a202c} .golive-card{background:#fff;border-radius:12px;padding:16px} .golive-list{padding-left:18px} .golive-step{margin:10px 0} .muted{color:#4a5568} .forward-row{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;border-top:1px solid #e2e8f0;padding:12px 0} .btn-row{display:flex;flex-wrap:wrap;gap:8px} .btn{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:12px 14px;border-radius:8px;background:#edf2f7;text-decoration:none;color:#1a202c;font-weight:600;border:0} .btn-primary{background:#2b6cb0;color:#fff} .btn-copy{background:#2c5282;color:#fff} code{font-size:16px;word-break:break-all} @media(max-width:720px){body{padding:12px} .btn{width:100%;box-sizing:border-box}}</style></head><body>
       <h1>${escHtml(client.config.companyName)}</h1>
-      ${renderGoLiveHtml({ client, steps, guide: buildForwardingGuide(number, client.config.overflowRingSeconds || 20) })}
+      ${renderGoLiveHtml({ client, steps, guide: buildForwardingGuide(number, 20) })}
       <script>document.body.addEventListener("click", async (e) => { const btn = e.target.closest("[data-copy]"); if (!btn) return; try { await navigator.clipboard.writeText(btn.dataset.copy); btn.textContent = "Copied"; } catch { prompt("Copy this code", btn.dataset.copy); } });</script>
       </body></html>`;
     res.type("text/html").send(html);
