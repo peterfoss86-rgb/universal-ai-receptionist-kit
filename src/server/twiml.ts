@@ -1,4 +1,5 @@
 import { renderTemplate } from "../config/loader.js";
+import { timeOfDayGreeting } from "../clients/timeOfDay.js";
 import { clientExtras, DEFAULT_AFTER_HOURS_MESSAGE, DEFAULT_RECORDING_CONSENT, recordingEnabled, transferTargetNumber, ringFirstTarget, ringToneFor } from "../clients/extras.js";
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
 
@@ -27,10 +28,15 @@ function personaliseGreeting(greeting: string, callerName: string): string {
   return `Hi ${name}, ${greeting}`;
 }
 
-export function buildGreetingText(config: ResolvedConfig, returningCallerName?: string): string {
+export function buildGreetingText(
+  config: ResolvedConfig,
+  returningCallerName?: string,
+  now: Date = new Date()
+): string {
   const baseGreeting = renderTemplate(config.greetingTemplate, {
     companyName: config.companyName,
     ownerName: config.ownerName,
+    timeOfDayGreeting: timeOfDayGreeting(now, config.timezone || "Europe/London"),
   });
   const greeting = returningCallerName ? personaliseGreeting(baseGreeting, returningCallerName) : baseGreeting;
   return applyRecordingNotice(config, greeting);
@@ -123,12 +129,13 @@ export function buildConversationRelayTwiml(
     clientId?: string;
     afterHours?: boolean;
     holiday?: boolean;
+    now?: Date;
   }
 ): string {
   const extras = clientExtras(config);
   const greeting = opts.afterHours || opts.holiday
     ? applyRecordingNotice(config, extras.afterHoursMessage?.trim() || DEFAULT_AFTER_HOURS_MESSAGE)
-    : buildGreetingText(config, opts.returningCallerName);
+    : buildGreetingText(config, opts.returningCallerName, opts.now);
   const hints = buildConversationRelayHints(config);
   const failoverUrl = `${config.publicBaseUrl}/twilio/voice/failover`;
   const effectiveVoiceId =
@@ -330,6 +337,7 @@ export function buildIncomingRouteTwiml(params: {
   clientId?: string;
   holiday?: boolean;
   ringFirst?: boolean;
+  now?: Date;
 }): string {
   if (params.mode === "failover_only") {
     return buildFailoverVoiceTwiml(params.config);
@@ -355,6 +363,7 @@ export function buildIncomingRouteTwiml(params: {
     clientId: params.clientId,
     afterHours,
     holiday: params.holiday,
+    now: params.now,
   });
 }
 

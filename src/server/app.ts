@@ -570,6 +570,7 @@ export function createReceptionistServer(
       returningCallerName: returning?.callerName,
       clientId: runtime.clientId,
       holiday: holidayToday,
+      now: nowProvider(),
       ringFirst:
         !holidayToday &&
         clientExtras(callConfig).ringFirstEnabled === true &&
@@ -621,6 +622,7 @@ export function createReceptionistServer(
         wsUrl: getWsUrl(),
         returningCallerName: returning?.callerName,
         clientId: runtime.clientId,
+        now: nowProvider(),
       })
     );
   };

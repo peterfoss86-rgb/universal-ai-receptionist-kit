@@ -24,7 +24,7 @@ export const TRADE_PRESETS: TradePreset[] = [
     industryLabel: "Heating & Plumbing",
     openingHours: { days: WEEKDAYS, start: "08:00", end: "18:00" },
     greeting:
-      "{{companyName}}, good morning. How can I help with your heating or plumbing today?",
+      "{{companyName}}, {{timeOfDayGreeting}}. How can I help with your heating or plumbing today?",
     postcodeRequired: true,
     emergencyCalloutFeeGbp: 95,
     emergencyCalloutDisclosure:
@@ -96,7 +96,7 @@ export const TRADE_PRESETS: TradePreset[] = [
     industryLabel: "Dental / Clinic",
     openingHours: { days: WEEKDAYS, start: "08:30", end: "17:30" },
     greeting:
-      "{{companyName}}, good morning. How can I help with your appointment today?",
+      "{{companyName}}, {{timeOfDayGreeting}}. How can I help with your appointment today?",
     postcodeRequired: false,
     services: [
       { id: "checkup", name: "Dental Check-up", durationMinutes: 20, fixedPriceGbp: 45 },
@@ -137,7 +137,7 @@ export const TRADE_PRESETS: TradePreset[] = [
     industryLabel: "Solicitor / Legal Practice",
     openingHours: { days: WEEKDAYS, start: "09:00", end: "17:30" },
     greeting:
-      "{{companyName}}, good morning. How can I help you today?",
+      "{{companyName}}, {{timeOfDayGreeting}}. How can I help you today?",
     postcodeRequired: false,
     services: [
       { id: "consult", name: "Initial Consultation", durationMinutes: 30, fixedPriceGbp: 0, priceNote: "Confirmed by the firm" },
@@ -197,7 +197,7 @@ export const TRADE_PRESETS: TradePreset[] = [
     industryLabel: "Clinic / Therapy Practice",
     openingHours: { days: WEEKDAYS, start: "08:30", end: "18:00" },
     greeting:
-      "{{companyName}}, good morning. How can I help with your appointment today?",
+      "{{companyName}}, {{timeOfDayGreeting}}. How can I help with your appointment today?",
     postcodeRequired: false,
     services: [
       { id: "consult", name: "New Patient Consultation", durationMinutes: 30, fixedPriceGbp: 55 },
