@@ -1,4 +1,5 @@
 import type { PostcodeCheckResult, PostcodeRoutingConfig } from "../types/index.js";
+import { parsePostcodeAttempt, speakUkPostcode } from "./postcodeSpeech.js";
 
 const UK_POSTCODE_REGEX = /^([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})$/;
 
@@ -66,6 +67,9 @@ const AMBIGUOUS_PHONETIC: Record<string, string> = {
  *  - "My postcode is ex2 5ab please" -> "EX2 5AB"
  */
 export function normaliseUkPostcode(rawInput: string): string | null {
+  const parsed = parsePostcodeAttempt(rawInput);
+  if (parsed.status === "complete" && parsed.postcode) return parsed.postcode;
+
   // First try direct compact postcode match inside a longer sentence
   const directMatch = rawInput
     .toUpperCase()
@@ -110,14 +114,7 @@ export function normaliseUkPostcode(rawInput: string): string | null {
 }
 
 export function buildPhoneticReadback(postcode: string): string {
-  return postcode
-    .split("")
-    .map((ch) => {
-      if (ch === " ") return ",";
-      return AMBIGUOUS_PHONETIC[ch] ?? ch;
-    })
-    .join(" ")
-    .replace(/\s+,/g, ",");
+  return speakUkPostcode(postcode) ?? postcode;
 }
 
 export function checkPostcodeServiceArea(

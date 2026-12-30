@@ -29,6 +29,35 @@ export function recordingEnabled(config: CompanyConfig | ResolvedConfig): boolea
   return clientExtras(config).recordingEnabled === true;
 }
 
+export interface ConversationPatience {
+  silencePromptMs: number;
+  silenceSecondPromptMs: number;
+  silenceHangupMs: number;
+  speechTimeoutMs: number;
+  interruptSensitivity: "low" | "medium" | "high";
+  interruptible: "speech";
+}
+
+function clamp(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+/** Per-client call patience. Defaults favour not cutting callers off. */
+export function conversationPatience(config: CompanyConfig | ResolvedConfig): ConversationPatience {
+  const extras = clientExtras(config);
+  const sensitivity = extras.interruptSensitivity;
+  return {
+    silencePromptMs: clamp(extras.silencePromptMs, 10000, 4000, 20000),
+    silenceSecondPromptMs: clamp(extras.silenceSecondPromptMs, 8000, 4000, 15000),
+    silenceHangupMs: clamp(extras.silenceHangupMs, 30000, 20000, 60000),
+    speechTimeoutMs: clamp(extras.speechTimeoutMs, 4000, 600, 5000),
+    interruptSensitivity:
+      sensitivity === "medium" || sensitivity === "high" || sensitivity === "low" ? sensitivity : "low",
+    interruptible: "speech",
+  };
+}
+
 /** Explicit ring-first off or callMode ai_first skips the legacy owner overflow ring. */
 export function skipOwnerOverflowRing(config: CompanyConfig | ResolvedConfig): boolean {
   const extras = clientExtras(config);

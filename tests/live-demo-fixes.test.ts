@@ -201,7 +201,8 @@ describe("Live shop demo fixes: calendar writes, ring-first off, returning greet
     const plain = withExtras({});
     plain.greetingTemplate = "Hello, you're through to {{companyName}}. How can I help today?";
     const returning = buildGreetingText(plain, "Sam");
-    expect(returning.startsWith("Hi Sam,")).toBe(true);
+    expect(returning.indexOf("Torbay Heating")).toBeGreaterThanOrEqual(0);
+    expect(returning.indexOf("Torbay Heating")).toBeLessThan(returning.indexOf("Hi Sam"));
     expect(returning).toContain("Torbay Heating");
     expect(returning.toLowerCase()).not.toContain("ai receptionist");
     expect(returning.toLowerCase()).not.toContain("recorded");
@@ -210,7 +211,7 @@ describe("Live shop demo fixes: calendar writes, ring-first off, returning greet
     const named = buildGreetingText(withAi, "Sam");
     expect(named).toContain("Torbay Heating");
     expect(named.toLowerCase()).toContain("ai receptionist");
-    expect(named.startsWith("Hi Sam,")).toBe(true);
+    expect(named.indexOf("Torbay Heating")).toBeLessThan(named.indexOf("Hi Sam"));
 
     const recorded = withExtras({ recordingEnabled: true });
     recorded.greetingTemplate = "Hello, you're through to {{companyName}}. How can I help today?";

@@ -138,9 +138,10 @@ describe("Professional British receptionist conversation suite", () => {
   it("C20 silence: gentle prompt, then polite goodbye with a text follow-up", async () => {
     const s = await start();
     bundles.push(s.bundle);
-    const frames = await converse(s.wsUrl, "CA_C20", ["Hello, I need some help", null, null]);
+    const frames = await converse(s.wsUrl, "CA_C20", ["Hello, I need some help", null, null, null]);
     const replies = texts(frames);
     expect(replies.some((t) => /still there/i.test(t))).toBe(true);
+    expect(replies.some((t) => /still here/i.test(t))).toBe(true);
     expect(replies.some((t) => /goodbye/i.test(t) && /text/i.test(t))).toBe(true);
     expect(frames.some((f) => f.type === "end" && String(f.handoffData).includes("caller_silent"))).toBe(true);
     const call = s.bundle.store.getCall("CA_C20");

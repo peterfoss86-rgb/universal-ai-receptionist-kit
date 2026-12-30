@@ -287,7 +287,8 @@ describe("HVAC UK Pack — Full 25-Point Automated Backtest Suite (T01–T25)", 
     const phonetic = checkPostcodeServiceArea("Tango Quebec 1, 4 Alpha Echo", config.postcodeRouting);
     expect(phonetic.normalisedPostcode).toBe("TQ1 4AE");
     expect(phonetic.zone).toBe("core");
-    expect(phonetic.phoneticReadback).toContain("T for Tango");
+    expect(phonetic.phoneticReadback).toContain("T, Q, one");
+    expect(phonetic.phoneticReadback).toContain("four, A, E");
 
     const spaced = checkPostcodeServiceArea("My post code is T Q 1 4 A E", config.postcodeRouting);
     expect(spaced.normalisedPostcode).toBe("TQ1 4AE");
@@ -320,8 +321,9 @@ describe("HVAC UK Pack — Full 25-Point Automated Backtest Suite (T01–T25)", 
       operatingMode: "direct_ai_override",
     });
     const greeting = bundle.orchestrator.buildReturningGreeting(session);
-    expect(greeting).toContain("Hi Sarah");
-    expect(greeting).toContain("TQ1 4AE");
+    expect(greeting).toBeNull();
+    const opening = buildGreetingText(config, "Sarah Jenkins");
+    expect(opening.indexOf(config.companyName)).toBeLessThan(opening.indexOf("Sarah"));
   });
 
   it("T12 — Spam / Robocall Rejection (Ends Call & Sends ZERO Owner Alerts)", async () => {

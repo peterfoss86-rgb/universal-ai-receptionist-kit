@@ -81,6 +81,11 @@ export interface SimpleClientInput {
   handoverNumbers?: unknown;
   handoverTimeoutSeconds?: unknown;
   afterHoursHandover?: unknown;
+  silencePromptMs?: unknown;
+  silenceSecondPromptMs?: unknown;
+  silenceHangupMs?: unknown;
+  speechTimeoutMs?: unknown;
+  interruptSensitivity?: unknown;
 }
 
 export class ClientValidationError extends Error {
@@ -428,6 +433,18 @@ function parseHandoverTimeout(raw: unknown, existing?: number): number {
   return Math.min(60, Math.max(5, n));
 }
 
+function parseOptionalInt(
+  raw: unknown,
+  existing: number | undefined,
+  min: number,
+  max: number
+): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return existing;
+  const n = Math.round(Number(raw));
+  if (!Number.isFinite(n)) return existing;
+  return Math.min(max, Math.max(min, n));
+}
+
 function parseCalendarProvider(
   raw: unknown,
   fallback: CompanyConfig["calendar"]["provider"]
@@ -526,6 +543,16 @@ function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): Clien
         : asTrimmed(input.afterHoursHandover).toLowerCase() === "message"
           ? "message"
           : existing?.afterHoursHandover ?? "message",
+    silencePromptMs: parseOptionalInt(input.silencePromptMs, existing?.silencePromptMs, 4000, 15000),
+    silenceSecondPromptMs: parseOptionalInt(input.silenceSecondPromptMs, existing?.silenceSecondPromptMs, 4000, 15000),
+    silenceHangupMs: parseOptionalInt(input.silenceHangupMs, existing?.silenceHangupMs, 20000, 60000),
+    speechTimeoutMs: parseOptionalInt(input.speechTimeoutMs, existing?.speechTimeoutMs, 600, 5000),
+    interruptSensitivity:
+      input.interruptSensitivity === "low" ||
+      input.interruptSensitivity === "medium" ||
+      input.interruptSensitivity === "high"
+        ? input.interruptSensitivity
+        : existing?.interruptSensitivity,
   };
 }
 

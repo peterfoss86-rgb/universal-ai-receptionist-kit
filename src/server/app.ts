@@ -783,36 +783,71 @@ export function createReceptionistServer(
     const runtime = runtimeFromRequest(req);
     const callerPhone = String(req.body?.From ?? "+447700900000");
     const callSid = String(req.body?.CallSid ?? `CA_failover_${Date.now()}`);
-    const callStatus = String(req.body?.CallStatus ?? "failed");
-    const relayError = req.body?.ErrorCode || req.body?.HandoffData;
+    const callStatus = String(req.body?.CallStatus ?? "");
+    const errorCode = req.body?.ErrorCode ? String(req.body.ErrorCode) : "";
+    const handoffData = typeof req.body?.HandoffData === "string" ? req.body.HandoffData : "";
     const existing = store.getCall(callSid);
     const hasRealConversation = Boolean(
       existing && ((existing.transcript?.length ?? 0) > 0 || existing.booked)
     );
+    const appEnded = /caller_silent|caller_said_goodbye|spam_blocked|human_handover|out_of_area/.test(
+      `${handoffData} ${existing?.endReason ?? ""}`
+    );
+    const callerHungUp = callStatus === "completed" && !errorCode;
+    const relayFailed = Boolean(errorCode) || callStatus === "failed";
 
     if (hasRealConversation && existing) {
-      // Preserve transcript, extracted fields, and any booking. Never replace a real
-      // conversation with a blank Failover SMS record.
+      const reason = appEnded
+        ? existing.endReason ?? "app_ended_conversation_relay"
+        : callerHungUp
+          ? "caller_hung_up"
+          : relayFailed
+            ? `relay_error:${errorCode || callStatus || "unknown"}`
+            : "conversation_relay_ended";
+      existing.endReason = existing.endReason ?? reason;
+      existing.endedBy = existing.endedBy ?? (callerHungUp ? "caller" : appEnded ? "app" : "relay");
       existing.transcript = [
         ...(existing.transcript ?? []),
         {
           speaker: "system",
-          text: "[failover] ConversationRelay ended; existing call record preserved",
+          text: `[call-end] ${reason}`,
           timestamp: nowProvider().toISOString(),
         },
       ];
-      if (!existing.booked && (callStatus !== "completed" || relayError)) {
-        if (missedCallTextBackEnabled(runtime.config)) {
-          const sent = await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime());
-          existing.smsSentIds = [...(existing.smsSentIds ?? []), sent.id];
-        }
-        existing.unbookedReason =
-          existing.unbookedReason ?? "Failover triggered after conversation — missed-call SMS sent";
-      }
+      // A real conversation, including a normal hang-up, is not a missed call.
       existing.clientId = existing.clientId ?? runtime.clientId;
       existing.companyName = existing.companyName ?? runtime.companyName;
       store.upsertCall(existing);
-    } else if (callStatus !== "completed" || relayError || !existing?.booked) {
+
+      if (relayFailed && !callerHungUp && !appEnded && callStatus !== "completed") {
+        const reconnects = Number(existing.extractedFields.relayReconnects ?? "0");
+        if (reconnects < 1) {
+          existing.extractedFields.relayReconnects = String(reconnects + 1);
+          store.upsertCall(existing);
+          res.type("text/xml").send(
+            buildConversationRelayTwiml(runtime.config, {
+              wsUrl: getWsUrl(),
+              clientId: runtime.clientId,
+              now: nowProvider(),
+            })
+          );
+          return;
+        }
+        res.type("text/xml").send(
+          [
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            "<Response>",
+            `  <Say language="en-GB">Sorry, the line dropped for a moment. Please call ${runtime.config.companyName} back and we will pick up where we left off.</Say>`,
+            "  <Hangup/>",
+            "</Response>",
+          ].join("\n")
+        );
+        return;
+      }
+
+      res.type("text/xml").send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      return;
+    } else if (!callerHungUp && (relayFailed || !existing?.booked)) {
       const sent = missedCallTextBackEnabled(runtime.config)
         ? await runtime.sms.sendFailoverMissedCall(callerPhone, nowProvider().getTime())
         : undefined;
