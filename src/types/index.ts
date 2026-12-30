@@ -100,11 +100,21 @@ export interface IndustryPack {
   llmDomainInstructions: string;
 }
 
+export interface BusinessHoursDayWindow {
+  /** 0 = Sunday ... 6 = Saturday */
+  day: number;
+  start: string;
+  end: string;
+  closed?: boolean;
+}
+
 export interface BusinessHoursWindow {
   /** 0 = Sunday ... 6 = Saturday */
   days: number[];
   start: string; // "08:00"
   end: string;   // "18:00"
+  /** Optional per-day hours. When set, runtime uses these instead of the single start/end. */
+  windows?: BusinessHoursDayWindow[];
 }
 
 export interface PostcodeRoutingConfig {
@@ -360,8 +370,9 @@ export interface WizardProgress {
   ownerEmail?: string;
   openingHours?: BusinessHoursWindow | string;
   greeting?: string;
-  services?: Array<{ name?: string; price?: number | string; durationMinutes?: number }>;
+  services?: Array<{ name?: string; price?: number | string; priceNote?: string; durationMinutes?: number }>;
   ringFirstSeconds?: number;
+  ringFirstEnabled?: boolean;
   twilioNumber?: string;
   productTier?: ProductTier;
 }

@@ -4,6 +4,7 @@ import type {
   CallRecord,
   ResolvedConfig,
 } from "../types/index.js";
+import { formatBusinessHours } from "../clients/hours.js";
 
 export interface ClaudeTurnResult {
   spokenText: string;
@@ -409,9 +410,6 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     ? `Returning caller: name=${returningCaller.callerName ?? "unknown"}, previous postcode=${returningCaller.postcode ?? "unknown"}, previous service=${returningCaller.serviceRequested ?? "unknown"}.`
     : "First-time caller (no prior call history).";
 
-  const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-  const openDays = config.businessHours.days.map((d) => dayNames[d] ?? String(d)).join(", ");
-
   return [
     `You are the live UK AI phone receptionist for ${config.companyName} (owner: ${config.ownerName}, industry: ${config.pack.name}).`,
     `Domain instructions: ${config.pack.llmDomainInstructions}`,
@@ -455,7 +453,7 @@ export function buildClaudeSystemPrompt(ctx: ClaudeTurnContext): string {
     "STRICT FACTUAL & PRICING RULES:",
     "- ONLY quote prices explicitly listed below. NEVER invent, estimate, or guess any price.",
     "- Never collect payment card numbers over the phone.",
-    `- Business hours (${config.timezone}): ${openDays} ${config.businessHours.start}-${config.businessHours.end}.`,
+    `- Business hours (${config.timezone}): ${formatBusinessHours(config.businessHours)}.`,
     config.emergencyCalloutFeeGbp !== undefined
       ? `- Emergency call-out fee: £${config.emergencyCalloutFeeGbp}${config.emergencyCalloutDisclosure ? ` — ${config.emergencyCalloutDisclosure}` : ""}`
       : "- Emergency call-out fee: confirmed by owner.",

@@ -55,7 +55,9 @@ Complete (still draft until go-live):
   "status": "draft",
   "clientId": "client_…",
   "missing": [],
+  "needsOwnNumber": false,
   "forwarding": {
+    "needsOwnNumber": false,
     "noAnswerCode": "**61*+447…**20#",
     "busyCode": "**67*+447…#",
     "unreachableCode": "**62*+447…#",
@@ -72,7 +74,9 @@ Set `createSelfSetupInvite: true` to also receive `inviteUrl`.
 
 ### Go live / undo
 
-`POST /api/clients/:id/go-live` → `{ "ok": true, "status": "live", "clientId": "…", "client": { … } }`
+`POST /api/clients/:id/go-live` body `{ "allowNoNumber": true }` only when the client has no dedicated number → `{ "ok": true, "status": "live", "clientId": "…", "client": { … } }`
+
+If the client has no dedicated number and is not the active demo client, complete onboarding returns `needsOwnNumber: true` and empty forwarding codes.
 
 `POST /api/clients/:id/undo-go-live` → `{ "ok": true, "status": "draft", "clientId": "…", "client": { … } }`
 

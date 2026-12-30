@@ -436,6 +436,17 @@ export function renderDashboardHtml(params: {
         <input id="wizardHoursStart" type="time" value="09:00" />
         <label for="wizardHoursEnd">Closes</label>
         <input id="wizardHoursEnd" type="time" value="17:30" />
+        <label><input type="checkbox" id="wizardSatDifferent" /> Saturday has different hours</label>
+        <div class="form-grid" id="wizardSatHours" hidden>
+          <div>
+            <label for="wizardSatStart">Saturday opens</label>
+            <input id="wizardSatStart" type="time" value="09:00" />
+          </div>
+          <div>
+            <label for="wizardSatEnd">Saturday closes</label>
+            <input id="wizardSatEnd" type="time" value="13:00" />
+          </div>
+        </div>
       </section>
       <section class="wizard-step" data-wizard-step="3">
         <h3>Services and prices</h3>
@@ -454,6 +465,7 @@ export function renderDashboardHtml(params: {
       </section>
       <section class="wizard-step" data-wizard-step="5">
         <h3>Ring-first and greeting</h3>
+        <label><input type="checkbox" id="wizardRingFirstEnabled" /> Ring the business first before the AI answers</label>
         <label for="wizardRingFirstSeconds">Ring first for (seconds)</label>
         <input id="wizardRingFirstSeconds" type="number" min="5" max="60" value="20" />
         <label for="wizardGreeting">Greeting</label>
@@ -1273,10 +1285,12 @@ export function renderDashboardHtml(params: {
       row.className = "service-row";
       row.innerHTML = '<input type="text" class="wiz-svc-name" placeholder="Service name" />' +
         '<input type="text" class="wiz-svc-price" placeholder="Price £ (optional)" />' +
+        '<input type="text" class="wiz-svc-note" placeholder="Note, e.g. free quote or from £60" />' +
         '<input type="text" class="wiz-svc-duration" placeholder="Minutes" />' +
         '<button type="button" class="btn btn-danger wiz-svc-remove">Remove</button>';
       row.querySelector(".wiz-svc-name").value = service && service.name ? service.name : "";
       row.querySelector(".wiz-svc-price").value = service && service.fixedPriceGbp != null ? String(service.fixedPriceGbp) : (service && service.price != null ? String(service.price) : "");
+      row.querySelector(".wiz-svc-note").value = service && service.priceNote ? service.priceNote : "";
       row.querySelector(".wiz-svc-duration").value = service && (service.durationMinutes || service.duration) ? String(service.durationMinutes || service.duration) : "60";
       row.querySelector(".wiz-svc-remove").addEventListener("click", () => row.remove());
       box.appendChild(row);
@@ -1286,6 +1300,7 @@ export function renderDashboardHtml(params: {
       return Array.from(document.querySelectorAll("#wizardServicesBox .service-row")).map((row) => ({
         name: row.querySelector(".wiz-svc-name").value,
         price: row.querySelector(".wiz-svc-price").value,
+        priceNote: row.querySelector(".wiz-svc-note").value,
         duration: row.querySelector(".wiz-svc-duration").value,
       })).filter((row) => row.name.trim());
     }
@@ -1310,18 +1325,27 @@ export function renderDashboardHtml(params: {
         clientId: document.getElementById("wizardClientId").value || undefined,
         companyName: document.getElementById("wizardCompanyName").value,
         preset: wizardPresetId,
-        openingHours: {
-          days: wizardSelectedDays,
-          start: document.getElementById("wizardHoursStart").value,
-          end: document.getElementById("wizardHoursEnd").value,
-        },
+        openingHours: wizardOpeningHours(),
         services: readWizardServices(),
         ownerMobile: document.getElementById("wizardOwnerMobile").value,
         transferNumber: document.getElementById("wizardTransferNumber").value,
         ownerEmail: document.getElementById("wizardOwnerEmail").value,
         ringFirstSeconds: document.getElementById("wizardRingFirstSeconds").value,
+        ringFirstEnabled: document.getElementById("wizardRingFirstEnabled").checked,
         greeting: document.getElementById("wizardGreeting").value,
       };
+    }
+
+    function wizardOpeningHours() {
+      const start = document.getElementById("wizardHoursStart").value;
+      const end = document.getElementById("wizardHoursEnd").value;
+      const windows = wizardSelectedDays.map((day) => {
+        if (day === 6 && document.getElementById("wizardSatDifferent").checked) {
+          return { day: day, start: document.getElementById("wizardSatStart").value, end: document.getElementById("wizardSatEnd").value };
+        }
+        return { day: day, start: start, end: end };
+      });
+      return { days: wizardSelectedDays, start: start, end: end, windows: windows };
     }
 
     function fillWizardReview() {
@@ -1337,6 +1361,10 @@ export function renderDashboardHtml(params: {
     function renderWizardGoLive(json) {
       const fwd = json.forwarding || {};
       const tap = (code, label) => code ? '<div class="forward-row"><div><strong>' + escapeHtml(label) + '</strong><br><code>' + escapeHtml(code) + '</code></div><div class="btn-row"><a class="btn btn-primary" href="tel:' + encodeURIComponent(code) + '">Tap to dial</a><button type="button" class="btn btn-copy" data-copy="' + escapeHtml(code) + '">Copy</button></div></div>' : "";
+      if (json.needsOwnNumber || fwd.needsOwnNumber) {
+        document.getElementById("wizardGoLiveBox").innerHTML = "<p>" + escapeHtml(fwd.message || "This client needs its own UK Twilio number before forwarding codes can be shown.") + "</p><p>" + escapeHtml((json.testCall && json.testCall.instructions) || "") + "</p>";
+        return;
+      }
       document.getElementById("wizardGoLiveBox").innerHTML =
         tap(fwd.noAnswerCode, "Forward when there is no answer") +
         tap(fwd.busyCode, "Forward when the line is busy") +
@@ -1366,6 +1394,7 @@ export function renderDashboardHtml(params: {
       document.getElementById("wizardTransferNumber").value = (client && client.config.extras && client.config.extras.transferNumber) || "";
       document.getElementById("wizardOwnerEmail").value = (client && client.config.extras && client.config.extras.ownerEmail) || "";
       document.getElementById("wizardRingFirstSeconds").value = (client && client.config.extras && client.config.extras.ringFirstSeconds) || 20;
+      document.getElementById("wizardRingFirstEnabled").checked = Boolean(client && client.config.extras && client.config.extras.ringFirstEnabled === true);
       document.getElementById("wizardGreeting").value = client ? client.config.greetingTemplate : "";
       wizardPresetId = "";
       document.querySelectorAll("#wizardPresetRow .preset-btn").forEach((btn) => btn.classList.remove("active"));
@@ -1403,6 +1432,9 @@ export function renderDashboardHtml(params: {
     document.getElementById("wizardHoursWeekdays").addEventListener("click", () => { wizardSelectedDays = [1, 2, 3, 4, 5]; renderWizardDays(); });
     document.getElementById("wizardHoursSat").addEventListener("click", () => { wizardSelectedDays = [1, 2, 3, 4, 5, 6]; renderWizardDays(); });
     document.getElementById("wizardHoursAll").addEventListener("click", () => { wizardSelectedDays = [0, 1, 2, 3, 4, 5, 6]; renderWizardDays(); });
+    document.getElementById("wizardSatDifferent").addEventListener("change", () => {
+      document.getElementById("wizardSatHours").hidden = !document.getElementById("wizardSatDifferent").checked;
+    });
     document.getElementById("wizardAddServiceBtn").addEventListener("click", () => addWizardServiceRow({}));
     document.getElementById("wizardCancelBtn").addEventListener("click", () => {
       document.getElementById("wizardCard").hidden = true;
@@ -1437,7 +1469,10 @@ export function renderDashboardHtml(params: {
     });
     document.getElementById("wizardGoLiveBtn").addEventListener("click", async () => {
       const id = document.getElementById("wizardClientId").value;
-      const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/go-live", { method: "POST", headers: authHeaders() });
+      const client = state.clients.find((c) => c.id === id);
+      const allowNoNumber = !(client && client.twilioNumber);
+      if (allowNoNumber && !window.confirm("This client has no dedicated UK Twilio number. Go live on the shared demo line?")) return;
+      const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/go-live", { method: "POST", headers: authHeaders(), body: JSON.stringify({ allowNoNumber: allowNoNumber }) });
       const json = await res.json();
       if (!res.ok) {
         setWizardStatus(json.error || "Could not go live.", true);

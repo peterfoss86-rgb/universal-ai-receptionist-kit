@@ -73,6 +73,16 @@ const CompanyConfigSchema = z.object({
     days: z.array(z.number().int().min(0).max(6)),
     start: z.string().regex(/^\d{2}:\d{2}$/),
     end: z.string().regex(/^\d{2}:\d{2}$/),
+    windows: z
+      .array(
+        z.object({
+          day: z.number().int().min(0).max(6),
+          start: z.string().regex(/^\d{2}:\d{2}$/),
+          end: z.string().regex(/^\d{2}:\d{2}$/),
+          closed: z.boolean().optional(),
+        })
+      )
+      .optional(),
   }),
   overflowRingSeconds: z.number().int().min(5).max(45).default(15),
   emergencyCalloutFeeGbp: z.number().nonnegative().optional(),

@@ -90,6 +90,13 @@ export function renderSelfSetupHtml(params: {
       <input id="hoursStart" type="time" value="09:00" />
       <label for="hoursEnd">Closes</label>
       <input id="hoursEnd" type="time" value="17:30" />
+      <label><input type="checkbox" id="satDifferent" /> Saturday has different hours</label>
+      <div id="satHours" hidden>
+        <label for="satStart">Saturday opens</label>
+        <input id="satStart" type="time" value="09:00" />
+        <label for="satEnd">Saturday closes</label>
+        <input id="satEnd" type="time" value="13:00" />
+      </div>
     </section>
 
     <section class="step" data-step="3">
@@ -169,10 +176,12 @@ export function renderSelfSetupHtml(params: {
       row.className = "service-row";
       row.innerHTML = '<input type="text" class="svc-name" placeholder="Service name" />' +
         '<input type="text" class="svc-price" placeholder="Price £ (optional)" />' +
+        '<input type="text" class="svc-note" placeholder="Note, e.g. free quote or from £60" />' +
         '<input type="text" class="svc-duration" placeholder="Minutes" />' +
         '<button type="button" class="btn svc-remove">Remove</button>';
       row.querySelector(".svc-name").value = service && service.name ? service.name : "";
       row.querySelector(".svc-price").value = service && service.fixedPriceGbp != null ? String(service.fixedPriceGbp) : (service && service.price != null ? String(service.price) : "");
+      row.querySelector(".svc-note").value = service && service.priceNote ? service.priceNote : "";
       row.querySelector(".svc-duration").value = service && (service.durationMinutes || service.duration) ? String(service.durationMinutes || service.duration) : "60";
       row.querySelector(".svc-remove").addEventListener("click", () => row.remove());
       box.appendChild(row);
@@ -182,6 +191,7 @@ export function renderSelfSetupHtml(params: {
       return Array.from(document.querySelectorAll("#servicesBox .service-row")).map((row) => ({
         name: row.querySelector(".svc-name").value,
         price: row.querySelector(".svc-price").value,
+        priceNote: row.querySelector(".svc-note").value,
         duration: row.querySelector(".svc-duration").value,
       })).filter((row) => row.name.trim());
     }
@@ -208,11 +218,7 @@ export function renderSelfSetupHtml(params: {
       return {
         companyName: document.getElementById("companyName").value,
         preset: presetId,
-        openingHours: {
-          days: selectedDays,
-          start: document.getElementById("hoursStart").value,
-          end: document.getElementById("hoursEnd").value,
-        },
+        openingHours: selfSetupHours(),
         services: readServices(),
         ownerMobile: document.getElementById("ownerMobile").value,
         transferNumber: document.getElementById("transferNumber").value,
@@ -221,6 +227,18 @@ export function renderSelfSetupHtml(params: {
         greeting: document.getElementById("greeting").value,
         submit: step === 6,
       };
+    }
+
+    function selfSetupHours() {
+      const start = document.getElementById("hoursStart").value;
+      const end = document.getElementById("hoursEnd").value;
+      const windows = selectedDays.map((day) => {
+        if (day === 6 && document.getElementById("satDifferent").checked) {
+          return { day: day, start: document.getElementById("satStart").value, end: document.getElementById("satEnd").value };
+        }
+        return { day: day, start: start, end: end };
+      });
+      return { days: selectedDays, start: start, end: end, windows: windows };
     }
 
     function fillReview() {
@@ -277,6 +295,9 @@ export function renderSelfSetupHtml(params: {
     document.getElementById("hoursWeekdays").addEventListener("click", () => { selectedDays = [1,2,3,4,5]; renderDays(); });
     document.getElementById("hoursWeekdaysSat").addEventListener("click", () => { selectedDays = [1,2,3,4,5,6]; renderDays(); });
     document.getElementById("hoursEveryDay").addEventListener("click", () => { selectedDays = [0,1,2,3,4,5,6]; renderDays(); });
+    document.getElementById("satDifferent").addEventListener("change", () => {
+      document.getElementById("satHours").hidden = !document.getElementById("satDifferent").checked;
+    });
     document.getElementById("addServiceBtn").addEventListener("click", () => addServiceRow({}));
     document.getElementById("backBtn").addEventListener("click", () => showStep(Math.max(1, step - 1)));
     document.getElementById("nextBtn").addEventListener("click", async () => {

@@ -353,11 +353,7 @@ export class ReceptionistStore {
     if (!client) return { ok: false, error: "That client could not be found." };
     if (client.isDefault) return { ok: false, error: "The original default client cannot be deleted." };
     this.state.clients = this.state.clients.filter((c) => c.id !== id);
-    this.state.selfSetupInvites = (this.state.selfSetupInvites ?? []).map((invite) =>
-      invite.clientId === id && !invite.revokedAt
-        ? { ...invite, revokedAt: new Date().toISOString() }
-        : invite
-    );
+    this.state.selfSetupInvites = (this.state.selfSetupInvites ?? []).filter((invite) => invite.clientId !== id);
     if (this.state.activeDemoClientId === id) {
       this.state.activeDemoClientId = this.getDefaultClient()?.id ?? null;
     }

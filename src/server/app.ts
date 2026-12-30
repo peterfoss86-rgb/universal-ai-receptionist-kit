@@ -71,6 +71,7 @@ import { extractDialledNumber, friendlyUkPhoneError, normaliseUkPhoneToE164, pho
 import { TRADE_PRESETS } from "../clients/presets.js";
 import {
   buildOnboardingCompletePayload,
+  forwardingForClient,
   clientIsLive,
   collectMissingFields,
   hydrateDraftConfig,
@@ -1355,7 +1356,11 @@ export function createReceptionistServer(
           calls: store.listCalls(),
           calendarConnected: Boolean(store.getCalendarConnection(client.id)),
         }),
-        forwarding: buildForwardingGuide(client.twilioNumber || sharedDemoNumber, 20),
+        forwarding: forwardingForClient({
+          client,
+          demoNumber: sharedDemoNumber,
+          activeDemoClientId: store.getActiveDemoClientId(),
+        }),
       })),
       invites: store.listSelfSetupInvites().map((invite) => ({
         id: invite.id,
@@ -1636,8 +1641,13 @@ export function createReceptionistServer(
       res.status(404).json({ error: "That client could not be found." });
       return;
     }
-      const number = client.twilioNumber || sharedDemoNumber;
     const seconds = client.config.extras?.ringFirstSeconds ?? 20;
+    const forwarding = forwardingForClient({
+      client,
+      demoNumber: sharedDemoNumber,
+      activeDemoClientId: store.getActiveDemoClientId(),
+      seconds,
+    });
     const steps = buildGoLiveChecklist({
       client,
       calls: store.listCalls(),
@@ -1647,8 +1657,9 @@ export function createReceptionistServer(
       clientId: client.id,
       status: clientIsLive(client) ? "live" : "draft",
       reviewStatus: client.reviewStatus ?? null,
+      needsOwnNumber: forwarding.needsOwnNumber === true,
       steps,
-      forwarding: buildForwardingGuide(number, seconds),
+      forwarding,
     });
   });
 
@@ -1716,12 +1727,21 @@ export function createReceptionistServer(
       res.status(400).json({ error: "Please add the owner's email address before sending the setup link by email." });
       return;
     }
+    const smsAttempted = channel !== "email";
+    const emailAttempted = Boolean(email) && channel !== "sms";
     res.json({
       ok: true,
       setupUrl,
-      smsDryRun,
-      emailDryRun,
-      emailed: Boolean(email) && channel !== "sms" ? true : Boolean(email),
+      smsDryRun: smsAttempted ? smsDryRun : true,
+      smsSent: smsAttempted && !smsDryRun,
+      smsStatus: !smsAttempted ? "not_requested" : smsDryRun ? "dry_run" : "sent",
+      emailDryRun: true,
+      emailed: false,
+      emailDelivered: false,
+      emailStatus: emailAttempted ? "not_delivered" : email ? "not_requested" : "no_email",
+      emailMessage: emailAttempted
+        ? "No email provider is configured, so the setup link was not emailed. The link is still available to copy."
+        : undefined,
     });
   });
 
@@ -1927,6 +1947,7 @@ export function createReceptionistServer(
           origin,
           demoNumber: sharedDemoNumber,
           demoDisplay: demoNumberDisplay,
+          activeDemoClientId: store.getActiveDemoClientId(),
         })
       : undefined;
     return {
@@ -2139,6 +2160,15 @@ export function createReceptionistServer(
       res.status(400).json({
         error: "Please finish the missing details before going live.",
         missing,
+      });
+      return;
+    }
+    const body = clientBody(req);
+    const allowNoNumber = body.allowNoNumber === true || body.allowNoNumber === "true";
+    if (!client.twilioNumber && !allowNoNumber) {
+      res.status(400).json({
+        error: "This client has no dedicated UK Twilio number. Add the number, or set allowNoNumber to true if they should go live on the shared demo line.",
+        needsOwnNumber: true,
       });
       return;
     }
