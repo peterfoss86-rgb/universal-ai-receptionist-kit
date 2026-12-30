@@ -70,6 +70,33 @@ describe("Phase 3 — spam blocklist, sales transcripts, and spam_blocked handli
     expect(
       detectSpamOrSalesCall("I run a marketing agency and my heating has broken").isSpam
     ).toBe(false);
+    expect(
+      detectSpamOrSalesCall("I found you on the first page of Google, my boiler's leaking").isSpam
+    ).toBe(false);
+    expect(
+      detectSpamOrSalesCall("I was wondering if we can get solar panels fitted").isSpam
+    ).toBe(false);
+    expect(
+      detectSpamOrSalesCall("My son works in lead generation, but I need a plumber").isSpam
+    ).toBe(false);
+    expect(
+      detectSpamOrSalesCall("I'm an energy broker and my radiator is cold").isSpam
+    ).toBe(false);
+  });
+
+  it("still flags clear pitches aimed at the business", () => {
+    expect(
+      detectSpamOrSalesCall("We can get your business on the first page of Google").isSpam
+    ).toBe(true);
+    expect(
+      detectSpamOrSalesCall("We're offering free solar panels under a government scheme").isSpam
+    ).toBe(true);
+    expect(
+      detectSpamOrSalesCall("I'm calling from a lead generation agency to offer you more enquiries").isSpam
+    ).toBe(true);
+    expect(
+      detectSpamOrSalesCall("Hello, we noticed your website and want to offer an SEO package for first page of Google rankings.").isSpam
+    ).toBe(true);
   });
 
   it("still ends actual cold-sales calls and keeps explicit blocklist behaviour", async () => {
@@ -114,6 +141,37 @@ describe("Phase 3 — spam blocklist, sales transcripts, and spam_blocked handli
       );
       expect(agencyTurn.endCall).toBe(false);
       expect(genuineAgency.record.category).not.toBe("Spam");
+
+      for (const [callSid, phone, utterance] of [
+        ["CA_GENUINE_FIRST_PAGE", "+447700900821", "I found you on the first page of Google, my boiler's leaking"],
+        ["CA_GENUINE_SOLAR_FIT", "+447700900822", "I was wondering if we can get solar panels fitted"],
+        ["CA_GENUINE_LEADGEN", "+447700900823", "My son works in lead generation, but I need a plumber"],
+        ["CA_GENUINE_BROKER", "+447700900824", "I'm an energy broker and my radiator is cold"],
+      ] as const) {
+        const session = bundle.orchestrator.createSession({
+          callSid,
+          callerPhone: phone,
+          operatingMode: "direct_ai_override",
+          clientId: DEFAULT_CLIENT_ID,
+        });
+        const turn = await bundle.orchestrator.handleCallerTurn(session, utterance);
+        expect(turn.endCall).toBe(false);
+        expect(session.record.category).not.toBe("Spam");
+        expect(session.record.category).not.toBe("spam_blocked");
+      }
+
+      const pitch = bundle.orchestrator.createSession({
+        callSid: "CA_PITCH_GOOGLE",
+        callerPhone: "+447700900825",
+        operatingMode: "direct_ai_override",
+        clientId: DEFAULT_CLIENT_ID,
+      });
+      const pitchTurn = await bundle.orchestrator.handleCallerTurn(
+        pitch,
+        "We can get your business on the first page of Google"
+      );
+      expect(pitchTurn.endCall).toBe(true);
+      expect(pitch.record.category).toBe("Spam");
 
       const sales = bundle.orchestrator.createSession({
         callSid: "CA_COLD_SALES",
