@@ -1,5 +1,14 @@
 import fs from "node:fs";
-import type { CallRecord, ClientProfile } from "../types/index.js";
+import type {
+  BookingRecord,
+  CalendarConnection,
+  CallRecord,
+  CallbackQueueItem,
+  ClientProfile,
+  ClientSecretBag,
+  IntegrationDryRunLog,
+  OAuthPendingState,
+} from "../types/index.js";
 
 export interface StorePersistenceState {
   calls: CallRecord[];
@@ -7,6 +16,12 @@ export interface StorePersistenceState {
   spendWarningAlertedMonth: Record<string, boolean>;
   clients: ClientProfile[];
   activeDemoClientId: string | null;
+  calendarConnections?: Record<string, CalendarConnection>;
+  oauthPending?: Record<string, OAuthPendingState>;
+  clientSecrets?: Record<string, ClientSecretBag>;
+  callbackQueue?: CallbackQueueItem[];
+  integrationLogs?: IntegrationDryRunLog[];
+  bookings?: Array<BookingRecord & { clientId?: string }>;
 }
 
 export function snapshotHasData(state: StorePersistenceState | undefined): boolean {
@@ -14,7 +29,9 @@ export function snapshotHasData(state: StorePersistenceState | undefined): boole
   return (
     (state.clients?.length ?? 0) > 0 ||
     (state.calls?.length ?? 0) > 0 ||
-    Object.keys(state.spendByMonthGbp ?? {}).length > 0
+    Object.keys(state.spendByMonthGbp ?? {}).length > 0 ||
+    Object.keys(state.calendarConnections ?? {}).length > 0 ||
+    (state.callbackQueue?.length ?? 0) > 0
   );
 }
 

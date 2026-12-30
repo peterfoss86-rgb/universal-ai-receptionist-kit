@@ -2,6 +2,7 @@ import { ConversationOrchestrator } from "../ai/orchestrator.js";
 import type { ClaudeConversationClient } from "../ai/claudeClient.js";
 import type { ReceptionistStore } from "../dashboard/store.js";
 import { createCalendarAdapter, type CalendarAdapter } from "../integrations/calendar.js";
+import { resolveCalendarAccessToken } from "../integrations/calendarAuth.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
 import { SmsService } from "../integrations/sms.js";
 import { TwilioTransferService } from "../integrations/twilioTransfer.js";
@@ -41,8 +42,40 @@ export function buildClientRuntime(params: {
       dryRun: params.dryRun,
       onSpendGbp: (amt) => params.store.recordSpendGbp(amt, params.nowProvider()),
     });
-  const calendar = params.calendar ?? createCalendarAdapter(config, { dryRun: params.dryRun });
-  const fsm = params.fsm ?? createFsmAdapter(config, { dryRun: params.dryRun });
+  const connection = params.store.getCalendarConnection(params.client.id);
+  const calendarConfig = connection
+    ? {
+        ...config,
+        calendar: {
+          ...config.calendar,
+          provider: connection.provider,
+          calendarId: connection.calendarId || config.calendar.calendarId,
+        },
+      }
+    : config;
+  const calendar =
+    params.calendar ??
+    createCalendarAdapter(calendarConfig, {
+      dryRun: params.dryRun,
+      clientId: params.client.id,
+      getAccessToken: () =>
+        resolveCalendarAccessToken({ store: params.store, clientId: params.client.id }),
+      onDryRun: (summary, payload) =>
+        params.store.logIntegration({
+          clientId: params.client.id,
+          kind: "calendar",
+          summary,
+          payload,
+        }),
+    });
+  const secrets = params.store.getClientSecrets(params.client.id);
+  const fsm =
+    params.fsm ??
+    createFsmAdapter(config, {
+      dryRun: params.dryRun,
+      apiKey: secrets.servicem8ApiKey ?? secrets.poweredNowApiKey,
+      accessToken: secrets.jobberAccessToken,
+    });
   const transferService =
     params.transferService ?? new TwilioTransferService(config, { dryRun: params.dryRun });
   const orchestrator = new ConversationOrchestrator({

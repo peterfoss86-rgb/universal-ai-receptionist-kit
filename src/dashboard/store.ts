@@ -1,9 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  BookingRecord,
+  CalendarConnection,
   CallRecord,
+  CallbackQueueItem,
   ClientProfile,
+  ClientSecretBag,
   CompanyConfig,
+  IntegrationDryRunLog,
+  OAuthPendingState,
   ProductTier,
   ResolvedConfig,
   SpendStatus,
@@ -39,6 +45,12 @@ export class ReceptionistStore {
     spendWarningAlertedMonth: {},
     clients: [],
     activeDemoClientId: null,
+    calendarConnections: {},
+    oauthPending: {},
+    clientSecrets: {},
+    callbackQueue: [],
+    integrationLogs: [],
+    bookings: [],
   };
   private readonly filePath?: string;
   private readonly config: ResolvedConfig;
@@ -84,6 +96,12 @@ export class ReceptionistStore {
       spendWarningAlertedMonth: loaded.spendWarningAlertedMonth ?? {},
       clients: Array.isArray(loaded.clients) ? loaded.clients.map((client) => this.withTier(client)) : [],
       activeDemoClientId: loaded.activeDemoClientId ?? null,
+      calendarConnections: loaded.calendarConnections ?? {},
+      oauthPending: loaded.oauthPending ?? {},
+      clientSecrets: loaded.clientSecrets ?? {},
+      callbackQueue: loaded.callbackQueue ?? [],
+      integrationLogs: loaded.integrationLogs ?? [],
+      bookings: loaded.bookings ?? [],
     };
     if (opts.writeFile !== false) this.writeFileSnapshot();
   }
@@ -409,8 +427,13 @@ export class ReceptionistStore {
         continue;
       }
 
-      if (startedMs < audioCutoffMs && call.recordingUrl && !call.audioPurged) {
+      const client = call.clientId ? this.getClient(call.clientId) : undefined;
+      const audioDays = client?.config.extras?.recordingRetentionDays ?? this.config.retention.audioDays;
+      const clientAudioCutoffMs = nowMs - audioDays * 86_400_000;
+      if (startedMs < clientAudioCutoffMs && (call.recordingUrl || call.recordingSid) && !call.audioPurged) {
         call.recordingUrl = undefined;
+        call.recordingSid = undefined;
+        call.voicemailUrl = undefined;
         call.audioPurged = true;
         purgedRecordings++;
       }
@@ -447,6 +470,115 @@ export class ReceptionistStore {
 
     this.persist();
     return status;
+  }
+
+  getCalendarConnection(clientId: string): CalendarConnection | undefined {
+    return this.state.calendarConnections?.[clientId];
+  }
+
+  saveCalendarConnection(connection: CalendarConnection): void {
+    this.state.calendarConnections = this.state.calendarConnections ?? {};
+    this.state.calendarConnections[connection.clientId] = connection;
+    this.persist();
+  }
+
+  clearCalendarConnection(clientId: string): void {
+    if (!this.state.calendarConnections) return;
+    delete this.state.calendarConnections[clientId];
+    this.persist();
+  }
+
+  saveOAuthPending(pending: OAuthPendingState): void {
+    this.state.oauthPending = this.state.oauthPending ?? {};
+    this.state.oauthPending[pending.state] = pending;
+    this.persist();
+  }
+
+  takeOAuthPending(state: string): OAuthPendingState | undefined {
+    const pending = this.state.oauthPending?.[state];
+    if (!pending) return undefined;
+    delete this.state.oauthPending![state];
+    this.persist();
+    return pending;
+  }
+
+  getClientSecrets(clientId: string): ClientSecretBag {
+    return { ...(this.state.clientSecrets?.[clientId] ?? {}) };
+  }
+
+  saveClientSecrets(clientId: string, secrets: ClientSecretBag): void {
+    this.state.clientSecrets = this.state.clientSecrets ?? {};
+    const current = this.state.clientSecrets[clientId] ?? {};
+    this.state.clientSecrets[clientId] = { ...current, ...secrets };
+    this.persist();
+  }
+
+  clientSecretFlags(clientId: string): {
+    hasServicem8ApiKey: boolean;
+    hasJobberAccessToken: boolean;
+    hasPoweredNowApiKey: boolean;
+  } {
+    const bag = this.getClientSecrets(clientId);
+    return {
+      hasServicem8ApiKey: Boolean(bag.servicem8ApiKey),
+      hasJobberAccessToken: Boolean(bag.jobberAccessToken),
+      hasPoweredNowApiKey: Boolean(bag.poweredNowApiKey),
+    };
+  }
+
+  listCallbackQueue(clientId?: string): CallbackQueueItem[] {
+    const items = this.state.callbackQueue ?? [];
+    return clientId ? items.filter((item) => item.clientId === clientId) : [...items];
+  }
+
+  upsertCallback(item: CallbackQueueItem): CallbackQueueItem {
+    this.state.callbackQueue = this.state.callbackQueue ?? [];
+    const idx = this.state.callbackQueue.findIndex((row) => row.id === item.id);
+    if (idx >= 0) this.state.callbackQueue[idx] = item;
+    else this.state.callbackQueue.unshift(item);
+    this.persist();
+    return item;
+  }
+
+  logIntegration(entry: Omit<IntegrationDryRunLog, "id" | "createdAt"> & { createdAt?: string }): IntegrationDryRunLog {
+    const logged: IntegrationDryRunLog = {
+      id: `ilog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      createdAt: entry.createdAt ?? new Date().toISOString(),
+      clientId: entry.clientId,
+      kind: entry.kind,
+      summary: entry.summary,
+      payload: entry.payload,
+    };
+    this.state.integrationLogs = [logged, ...(this.state.integrationLogs ?? [])].slice(0, 200);
+    this.persist();
+    console.info(`[dry-run] ${logged.kind}: ${logged.summary}`);
+    return logged;
+  }
+
+  listIntegrationLogs(limit = 50): IntegrationDryRunLog[] {
+    return (this.state.integrationLogs ?? []).slice(0, limit);
+  }
+
+  upsertBooking(booking: BookingRecord & { clientId?: string }): void {
+    this.state.bookings = this.state.bookings ?? [];
+    const idx = this.state.bookings.findIndex((row) => row.bookingId === booking.bookingId);
+    if (idx >= 0) this.state.bookings[idx] = booking;
+    else this.state.bookings.unshift(booking);
+    this.persist();
+  }
+
+  listBookings(clientId?: string): Array<BookingRecord & { clientId?: string }> {
+    const rows = this.state.bookings ?? [];
+    return clientId ? rows.filter((row) => !row.clientId || row.clientId === clientId) : [...rows];
+  }
+
+  findActiveBookingForCaller(
+    callerPhone: string,
+    clientId?: string
+  ): (BookingRecord & { clientId?: string }) | undefined {
+    return this.listBookings(clientId).find(
+      (row) => row.callerPhone === callerPhone && row.status !== "cancelled"
+    );
   }
 
   getSpendStatus(now = new Date()): SpendStatus {

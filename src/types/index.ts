@@ -182,10 +182,15 @@ export interface CompanyConfig {
     defaultSlotMinutes: number;
   };
   fsm: {
-    provider: "servicem8" | "jobber" | "tradify" | "webhook" | "none";
+    provider: "servicem8" | "jobber" | "tradify" | "powerednow" | "webhook" | "none";
     webhookUrl?: string;
     emailToEnquiryAddress?: string;
   };
+  /**
+   * Optional per-client extras. Every integration stays off until the owner
+   * turns it on in the dashboard. Secrets never live on this object.
+   */
+  extras?: ClientExtras;
   smsTemplates: SmsTemplatesConfig;
   smsRepeatGuardMinutes: number; // default 120 (2 hours)
   retention: {
@@ -250,6 +255,93 @@ export interface BookingRecord {
   endIso: string;
   notes?: string;
   status: "confirmed" | "rescheduled" | "cancelled";
+  /** Remote Google / Outlook event id when a live calendar write succeeded. */
+  externalEventId?: string;
+}
+
+export type SupportedLanguageCode =
+  | "en-GB"
+  | "cy-GB"
+  | "pl-PL"
+  | "ro-RO"
+  | "es-ES"
+  | "pa-IN"
+  | "ur-IN"
+  | "fr-FR";
+
+export interface ClientExtras {
+  whatsappEnabled?: boolean;
+  whatsappSender?: string;
+  recordingEnabled?: boolean;
+  recordingConsentLine?: string;
+  recordingRetentionDays?: number;
+  multilingualEnabled?: boolean;
+  allowedLanguages?: SupportedLanguageCode[];
+  faqKnowledge?: string;
+  afterHoursModeEnabled?: boolean;
+  afterHoursMessage?: string;
+  holidayDates?: string[];
+  stripePaymentLinkUrl?: string;
+  missedCallTextBackEnabled?: boolean;
+  reviewRequestMessage?: string;
+  jobWebhookEnabled?: boolean;
+  jobWebhookUrl?: string;
+  customScript?: string;
+  qualificationQuestions?: string[];
+  transferEnabled?: boolean;
+  transferNumber?: string;
+  onCallNumber?: string;
+  voicemailEnabled?: boolean;
+  reminderHoursBefore?: number;
+  reviewUrl?: string;
+  staffDiaries?: Array<{ name: string; calendarId?: string; transferNumber?: string }>;
+}
+
+export interface CalendarConnection {
+  clientId: string;
+  provider: "google" | "outlook";
+  refreshToken: string;
+  accessToken?: string;
+  accessTokenExpiresAt?: string;
+  calendarId: string;
+  connectedAt: string;
+  accountEmail?: string;
+}
+
+export interface OAuthPendingState {
+  state: string;
+  clientId: string;
+  provider: "google" | "outlook";
+  createdAt: string;
+}
+
+export interface ClientSecretBag {
+  servicem8ApiKey?: string;
+  jobberAccessToken?: string;
+  poweredNowApiKey?: string;
+}
+
+export interface CallbackQueueItem {
+  id: string;
+  clientId: string;
+  callSid?: string;
+  callerPhone: string;
+  callerName?: string;
+  reason: string;
+  preferredTime?: string;
+  status: "queued" | "scheduled" | "done" | "cancelled";
+  scheduledFor?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IntegrationDryRunLog {
+  id: string;
+  clientId?: string;
+  kind: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+  createdAt: string;
 }
 
 export type ProductTier = "text_back" | "ai_receptionist";
@@ -298,6 +390,14 @@ export interface CallRecord {
   bookingId?: string;
   unbookedReason?: string;
   recordingUrl?: string;
+  recordingSid?: string;
+  callSummary?: string;
+  detectedLanguage?: SupportedLanguageCode;
+  bookingStartIso?: string;
+  bookingEndIso?: string;
+  reminderSent?: boolean;
+  voicemailUrl?: string;
+  staffName?: string;
   transcript: TranscriptTurn[];
   smsSentIds: string[];
   fsmSynced: boolean;
@@ -321,10 +421,21 @@ export interface SmsLogEntry {
   to: string;
   from: string;
   body: string;
-  purpose: "caller_confirmation" | "caller_photo_link" | "caller_callback" | "owner_job_card" | "owner_alert" | "failover_missed_call" | "override_reply";
+  purpose:
+    | "caller_confirmation"
+    | "caller_photo_link"
+    | "caller_callback"
+    | "owner_job_card"
+    | "owner_alert"
+    | "failover_missed_call"
+    | "override_reply"
+    | "payment_link"
+    | "review_request"
+    | "missed_call_text_back";
   sentAt: string;
   dryRun: boolean;
   suppressedByRepeatGuard?: boolean;
+  channel?: "sms" | "whatsapp";
 }
 
 export interface SpendStatus {
