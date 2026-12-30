@@ -53,6 +53,7 @@ describe("Preset greetings and recording consent", () => {
       expect(preset.greeting.startsWith("{{companyName}}")).toBe(true);
       expect(preset.greeting.toLowerCase()).not.toMatch(/\bai\b|artificial|virtual assistant|receptionist/);
       expect(preset.greeting.toLowerCase()).not.toContain("record");
+      expect(preset.greeting.toLowerCase()).not.toContain("good morning");
     }
 
     const { bundle, baseUrl } = await startServer();
