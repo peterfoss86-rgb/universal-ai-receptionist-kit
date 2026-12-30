@@ -8,6 +8,7 @@ import type {
   ClientSecretBag,
   IntegrationDryRunLog,
   OAuthPendingState,
+  SelfSetupInvite,
 } from "../types/index.js";
 
 export interface StorePersistenceState {
@@ -22,6 +23,7 @@ export interface StorePersistenceState {
   callbackQueue?: CallbackQueueItem[];
   integrationLogs?: IntegrationDryRunLog[];
   bookings?: Array<BookingRecord & { clientId?: string }>;
+  selfSetupInvites?: SelfSetupInvite[];
 }
 
 export function snapshotHasData(state: StorePersistenceState | undefined): boolean {
@@ -31,7 +33,8 @@ export function snapshotHasData(state: StorePersistenceState | undefined): boole
     (state.calls?.length ?? 0) > 0 ||
     Object.keys(state.spendByMonthGbp ?? {}).length > 0 ||
     Object.keys(state.calendarConnections ?? {}).length > 0 ||
-    (state.callbackQueue?.length ?? 0) > 0
+    (state.callbackQueue?.length ?? 0) > 0 ||
+    (state.selfSetupInvites?.length ?? 0) > 0
   );
 }
 

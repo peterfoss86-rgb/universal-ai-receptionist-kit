@@ -71,6 +71,8 @@ Every extra is optional on the client edit form. Until you add the matching acco
 - Cancel a booking by texting CANCEL, or move it with RESCHEDULE Tuesday 10am
 - Staff diaries, entered one person per line on the client form
 - A Go live checklist on each client card, with tap-to-dial UK forwarding codes and a setup link you can text to the owner
+- A tap-through **New client** wizard: name and type, hours, services, mobiles, greeting, then a draft go-live screen. Only **Go live** switches the client on
+- **Invite customer to set up**: send a private link so the owner can fill in their own details. It stays **Awaiting your review** until you go live
 
 Zapier: turn on the job webhook, paste your Catch Hook URL, and map the JSON fields (`event`, `callerName`, `callerPhone`, `serviceRequested`, `bookingId`, `booked`).
 

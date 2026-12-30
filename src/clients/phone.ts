@@ -22,6 +22,17 @@ export function normaliseUkPhoneToE164(raw: unknown): string | null {
   return `+44${national}`;
 }
 
+export function friendlyUkPhoneError(raw: unknown, label = "UK phone number"): string | null {
+  const text = raw === undefined || raw === null ? "" : String(raw).trim();
+  if (!text) {
+    return `Please enter the ${label}, such as 07700 900123.`;
+  }
+  if (!normaliseUkPhoneToE164(text)) {
+    return `That ${label} does not look right. Try a UK number such as 07700 900123 or +44 7700 900123.`;
+  }
+  return null;
+}
+
 export function phonesMatch(a: unknown, b: unknown): boolean {
   const left = normaliseUkPhoneToE164(a);
   const right = normaliseUkPhoneToE164(b);

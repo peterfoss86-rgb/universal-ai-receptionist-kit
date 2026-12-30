@@ -44,7 +44,7 @@ import {
   oauthSetupMessage,
 } from "../integrations/oauth.js";
 import { callLogToCsv, callMatchesSearch } from "../dashboard/csvExport.js";
-import { clientExtras, missedCallTextBackEnabled, isHolidayDate, ringToneFor } from "../clients/extras.js";
+import { clientExtras, missedCallTextBackEnabled, isHolidayDate, ringToneFor, skipOwnerOverflowRing } from "../clients/extras.js";
 import { handoverTimeoutSeconds, HANDOVER_RETURN_LINE } from "../ai/humanHandover.js";
 import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
 import { extractRequestedDateYmd, extractTimeOfDayPreference, pickMatchingSlot } from "../ai/orchestrator.js";
@@ -55,6 +55,7 @@ import type {
   ClientProfile,
   CompanyConfig,
   ResolvedConfig,
+  SelfSetupInvite,
   SpendStatus,
   UploadedPhotoRecord,
 } from "../types/index.js";
@@ -66,8 +67,25 @@ import {
   optionalDedicatedNumber,
   parseProductTier,
 } from "../clients/hydrate.js";
-import { extractDialledNumber, normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
+import { extractDialledNumber, friendlyUkPhoneError, normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
 import { TRADE_PRESETS } from "../clients/presets.js";
+import {
+  buildOnboardingCompletePayload,
+  clientIsLive,
+  collectMissingFields,
+  hydrateDraftConfig,
+  inviteExpiryIso,
+  inviteIsActive,
+  mergeWizardProgress,
+  newInviteToken,
+  newSetupToken,
+  presetChoices,
+  progressFromClient,
+  publicSelfSetupClient,
+  DEFAULT_INVITE_HOURS,
+} from "../clients/onboarding.js";
+import { requestIp, selfSetupRateLimit, SlidingWindowLimiter } from "../clients/selfSetup.js";
+import { renderSelfSetupHtml } from "../dashboard/selfSetupHtml.js";
 import { buildClientRuntime, type ClientRuntime } from "../clients/runtime.js";
 import { calculateClientRoi } from "../dashboard/roi.js";
 import {
@@ -214,7 +232,8 @@ export function createReceptionistServer(
       client.isDefault &&
       client.id === DEFAULT_CLIENT_ID &&
       client.updatedAt === defaultRuntime.updatedAt &&
-      client.config.companyName === config.companyName;
+      client.config.companyName === config.companyName &&
+      !store.getCalendarConnection(client.id);
     if (isUntouchedDefault) {
       return { ...defaultRuntime, client, updatedAt: client.updatedAt };
     }
@@ -399,6 +418,7 @@ export function createReceptionistServer(
     "/api/callbacks",
     "/api/reminders",
     "/api/export",
+    "/api/onboard",
     "/oauth/google/start",
     "/oauth/microsoft/start",
   ];
@@ -457,8 +477,27 @@ export function createReceptionistServer(
     });
   });
 
+  const draftNotLiveTwiml =
+    '<?xml version="1.0" encoding="UTF-8"?><Response><Say language="en-GB">Sorry, this receptionist is not switched on yet. Please call back later.</Say><Hangup/></Response>';
+
+  const rejectDraftDedicatedCall = (req: Request, res: Response, channel: "voice" | "sms"): boolean => {
+    const body =
+      req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const resolved = store.resolveClientForCall(extractDialledNumber(body), sharedDemoNumber);
+    if (resolved.reason !== "draft_not_live") return false;
+    if (channel === "sms") {
+      res.json({ accepted: false, draft: true, error: "This receptionist is not switched on yet." });
+      return true;
+    }
+    res.type("text/xml").send(draftNotLiveTwiml);
+    return true;
+  };
+
   // 1. Primary Twilio Voice Incoming Webhook
   app.post("/twilio/voice/incoming", async (req, res) => {
+    if (rejectDraftDedicatedCall(req, res, "voice")) return;
     const runtime = runtimeFromRequest(req);
     const callConfig = runtime.config;
     const callerPhone = String(req.body?.From ?? "+447700900000");
@@ -513,8 +552,15 @@ export function createReceptionistServer(
     }
 
     const holidayToday = isHolidayDate(callConfig, nowProvider());
-    const routedMode =
+    let routedMode =
       holidayToday && effectiveMode !== "failover_only" ? "out_of_hours" : effectiveMode;
+    if (
+      routedMode === "overflow" &&
+      skipOwnerOverflowRing(callConfig) &&
+      clientExtras(callConfig).ringFirstEnabled !== true
+    ) {
+      routedMode = "direct_ai_override";
+    }
 
     const twiml = buildIncomingRouteTwiml({
       config: callConfig,
@@ -871,6 +917,7 @@ export function createReceptionistServer(
 
   // 7. Inbound SMS Webhook — "On the Tools" Override Commands (ON / OFF / AI ON 1H / BUSY 2H)
   app.post("/twilio/sms/incoming", async (req, res) => {
+    if (rejectDraftDedicatedCall(req, res, "sms")) return;
     const runtime = runtimeFromRequest(req);
     const from = String(req.body?.From ?? "");
     const body = String(req.body?.Body ?? "");
@@ -1308,6 +1355,14 @@ export function createReceptionistServer(
         }),
         forwarding: buildForwardingGuide(client.twilioNumber || sharedDemoNumber, 20),
       })),
+      invites: store.listSelfSetupInvites().map((invite) => ({
+        id: invite.id,
+        clientId: invite.clientId,
+        expiresAt: invite.expiresAt,
+        revokedAt: invite.revokedAt ?? null,
+        submittedAt: invite.submittedAt ?? null,
+        active: inviteIsActive(invite, nowProvider()),
+      })),
       calendar: store.listClients().map((client) => ({
         clientId: client.id,
         connected: Boolean(store.getCalendarConnection(client.id)),
@@ -1388,6 +1443,10 @@ export function createReceptionistServer(
         body,
         existing
       );
+      updated.onboardingStatus = existing.onboardingStatus;
+      updated.reviewStatus = existing.reviewStatus;
+      updated.wizardProgress = existing.wizardProgress;
+      updated.wentLiveAt = existing.wentLiveAt;
       store.upsertClient(updated);
       saveSecretsFromBody(updated.id, body);
       invalidateRuntime(updated.id);
@@ -1576,6 +1635,7 @@ export function createReceptionistServer(
       return;
     }
       const number = client.twilioNumber || sharedDemoNumber;
+    const seconds = client.config.extras?.ringFirstSeconds ?? 20;
     const steps = buildGoLiveChecklist({
       client,
       calls: store.listCalls(),
@@ -1583,8 +1643,10 @@ export function createReceptionistServer(
     });
     res.json({
       clientId: client.id,
+      status: clientIsLive(client) ? "live" : "draft",
+      reviewStatus: client.reviewStatus ?? null,
       steps,
-      forwarding: buildForwardingGuide(number, 20),
+      forwarding: buildForwardingGuide(number, seconds),
     });
   });
 
@@ -1619,15 +1681,28 @@ export function createReceptionistServer(
       setupLinkSentAt: nowProvider().toISOString(),
     };
     store.upsertClient(client);
+    const body = clientBody(req);
+    const channel = String(body.channel ?? "sms").toLowerCase();
     const runtime = runtimeForClient(client);
-    const sms = await runtime.sms.sendSms({
-      to: client.config.ownerMobile,
-      body: `${client.config.companyName}: Your go-live steps are here: ${setupUrl}`,
-      purpose: "setup_link",
-    });
+    let smsDryRun = true;
+    if (channel !== "email") {
+      const sms = await runtime.sms.sendSms({
+        to: client.config.ownerMobile,
+        body: `${client.config.companyName}: Your go-live steps are here: ${setupUrl}`,
+        purpose: "setup_link",
+      });
+      smsDryRun = sms.dryRun;
+    }
     const email = client.config.extras?.ownerEmail;
     let emailDryRun = true;
-    if (email) {
+    if (email && channel !== "sms") {
+      store.logIntegration({
+        clientId: client.id,
+        kind: "email",
+        summary: `Would email setup link to ${email}`,
+        payload: { to: email, setupUrl },
+      });
+    } else if (email && channel === "sms") {
       store.logIntegration({
         clientId: client.id,
         kind: "email",
@@ -1635,12 +1710,16 @@ export function createReceptionistServer(
         payload: { to: email, setupUrl },
       });
     }
+    if (channel === "email" && !email) {
+      res.status(400).json({ error: "Please add the owner's email address before sending the setup link by email." });
+      return;
+    }
     res.json({
       ok: true,
       setupUrl,
-      smsDryRun: sms.dryRun,
+      smsDryRun,
       emailDryRun,
-      emailed: Boolean(email),
+      emailed: Boolean(email) && channel !== "sms" ? true : Boolean(email),
     });
   });
 
@@ -1730,6 +1809,10 @@ export function createReceptionistServer(
         store.upsertClient(client);
         invalidateRuntime(client.id);
       }
+      if (pending.selfSetupToken) {
+        res.type("text/html").send("<p>Calendar connected. You can close this tab and return to your setup page.</p>");
+        return;
+      }
       res.type("text/html").send("<p>Calendar connected. You can close this tab and return to the dashboard.</p>");
     } catch (err) {
       const message = err instanceof Error ? err.message : "Calendar connection failed";
@@ -1761,6 +1844,449 @@ export function createReceptionistServer(
   app.post("/api/retention/purge", (_req, res) => {
     res.json(store.runRetentionPurge(nowProvider().getTime()));
   });
+
+  const demoNumberDisplay = "07427 135 413";
+  const selfSetupLimiter = new SlidingWindowLimiter(selfSetupRateLimit(), 10 * 60_000);
+
+  const ensureSetupToken = (client: ClientProfile): ClientProfile => {
+    if (client.goLive?.setupToken) return client;
+    client.goLive = { ...(client.goLive ?? {}), setupToken: newSetupToken() };
+    store.upsertClient(client);
+    return client;
+  };
+
+  const saveOnboardingClient = (params: {
+    body: Record<string, unknown>;
+    existing?: ClientProfile;
+    forceDraft?: boolean;
+  }): { client: ClientProfile; missing: ReturnType<typeof collectMissingFields> } => {
+    const existing = params.existing;
+    if (existing && existing.isDefault && params.forceDraft) {
+      throw new ClientValidationError("The original default client is already live and cannot be turned into a draft.");
+    }
+    const progress = mergeWizardProgress(existing ? progressFromClient(existing) : undefined, params.body);
+    if (params.body.ownerMobile !== undefined || params.body.ownerPhone !== undefined) {
+      const problem = friendlyUkPhoneError(params.body.ownerMobile ?? params.body.ownerPhone, "owner's mobile number");
+      if (problem && String(params.body.ownerMobile ?? params.body.ownerPhone ?? "").trim()) {
+        throw new ClientValidationError(problem);
+      }
+    }
+    if (params.body.transferNumber !== undefined && String(params.body.transferNumber ?? "").trim()) {
+      const problem = friendlyUkPhoneError(params.body.transferNumber, "transfer number");
+      if (problem) throw new ClientValidationError(problem);
+    }
+    const dedicated = optionalDedicatedNumber(progress.twilioNumber);
+    assertDedicatedNumber(dedicated, existing?.id);
+    const company = hydrateDraftConfig({
+      progress,
+      template: templateCompany,
+      existing: existing?.config,
+      sharedTwilioNumber: dedicated ?? sharedDemoNumber,
+    });
+    const nowIso = nowProvider().toISOString();
+    const keepLive = existing ? clientIsLive(existing) && existing.onboardingStatus !== "draft" && !params.forceDraft : false;
+    const profile: ClientProfile = applyClientGuardFields(
+      {
+        ...(existing ?? {
+          id: `client_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          isDefault: false,
+          createdAt: nowIso,
+          productTier: parseProductTier(progress.productTier),
+        }),
+        twilioNumber: dedicated ?? existing?.twilioNumber,
+        productTier: progress.productTier ? parseProductTier(progress.productTier) : existing?.productTier ?? "ai_receptionist",
+        updatedAt: nowIso,
+        config: company,
+        onboardingStatus: keepLive ? existing?.onboardingStatus ?? "live" : "draft",
+        reviewStatus: existing?.reviewStatus,
+        wizardProgress: progress,
+        wentLiveAt: existing?.wentLiveAt,
+        goLive: existing?.goLive,
+      } as ClientProfile,
+      params.body,
+      existing
+    );
+    const missing = collectMissingFields(progress);
+    if (missing.length === 0) {
+      ensureSetupToken(profile);
+    }
+    store.upsertClient(profile);
+    invalidateRuntime(profile.id);
+    return { client: store.getClient(profile.id)!, missing };
+  };
+
+  const onboardingResponse = (req: Request, client: ClientProfile, missing: ReturnType<typeof collectMissingFields>) => {
+    const origin = requestOrigin(req, config.publicBaseUrl);
+    const complete = missing.length === 0;
+    const ready = complete ? ensureSetupToken(client) : client;
+    const payload = complete
+      ? buildOnboardingCompletePayload({
+          client: ready,
+          origin,
+          demoNumber: sharedDemoNumber,
+          demoDisplay: demoNumberDisplay,
+        })
+      : undefined;
+    return {
+      ok: true,
+      complete,
+      status: clientIsLive(ready) ? "live" : "draft",
+      reviewStatus: ready.reviewStatus ?? null,
+      clientId: ready.id,
+      missing,
+      client: ready,
+      ...(payload ?? {}),
+    };
+  };
+
+  const invitePublicUrl = (req: Request, token: string) =>
+    `${requestOrigin(req, config.publicBaseUrl)}/self-setup/${token}`;
+
+  const createInviteForClient = (client: ClientProfile, hours?: number): SelfSetupInvite => {
+    const now = nowProvider();
+    store.revokeInvitesForClient(client.id, now.toISOString());
+    const invite: SelfSetupInvite = {
+      id: `invite_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      token: newInviteToken(),
+      clientId: client.id,
+      createdAt: now.toISOString(),
+      expiresAt: inviteExpiryIso(now, hours && hours > 0 ? hours : DEFAULT_INVITE_HOURS),
+    };
+    store.saveSelfSetupInvite(invite);
+    return invite;
+  };
+
+  const readActiveInvite = (token: string): { invite: SelfSetupInvite; client: ClientProfile } | { error: string; status: number } => {
+    const invite = store.getSelfSetupInviteByToken(token);
+    if (!invite) return { error: "That setup link is not valid.", status: 404 };
+    if (invite.revokedAt) return { error: "That setup link has been cancelled. Please ask for a new one.", status: 410 };
+    if (!inviteIsActive(invite, nowProvider())) {
+      return { error: "That setup link has expired. Please ask for a new one.", status: 410 };
+    }
+    const client = store.getClient(invite.clientId);
+    if (!client) return { error: "That setup link is not valid.", status: 404 };
+    return { invite, client };
+  };
+
+  const guardSelfSetup = (req: Request, res: Response): boolean => {
+    const ip = requestIp(req.headers as Record<string, unknown>, req.ip || "unknown");
+    const token = String(req.params.token ?? "");
+    if (!selfSetupLimiter.allow(`ip:${ip}`) || (token && !selfSetupLimiter.allow(`token:${token}`))) {
+      res.status(429).json({ error: "Please wait a few minutes before trying that setup link again." });
+      return false;
+    }
+    return true;
+  };
+
+  app.post("/api/onboard", async (req, res) => {
+    try {
+      const body = clientBody(req);
+      const existingId = String(body.clientId ?? "").trim();
+      const existing = existingId ? store.getClient(existingId) : undefined;
+      if (existingId && !existing) {
+        res.status(404).json({ error: "That client could not be found." });
+        return;
+      }
+      const saved = saveOnboardingClient({ body, existing, forceDraft: !existing || existing.onboardingStatus === "draft" });
+      let invitePayload: Record<string, unknown> | undefined;
+      if (body.createSelfSetupInvite === true || body.selfSetupInvite === true) {
+        const hours = Number(body.expiresInHours);
+        const invite = createInviteForClient(saved.client, Number.isFinite(hours) ? hours : undefined);
+        const inviteUrl = invitePublicUrl(req, invite.token);
+        if (body.sendInvite === true || body.invitePhone || body.inviteEmail) {
+          const phone = normaliseUkPhoneToE164(body.invitePhone ?? saved.client.config.ownerMobile);
+          if (phone && String(body.invitePhone ?? "").trim()) {
+            const runtime = runtimeForClient(saved.client);
+            await runtime.sms.sendSms({
+              to: phone,
+              body: `Please set up your receptionist here: ${inviteUrl}`,
+              purpose: "setup_link",
+            });
+            invite.sentToPhone = phone;
+          }
+          const email = String(body.inviteEmail ?? saved.client.config.extras?.ownerEmail ?? "").trim();
+          if (email) {
+            store.logIntegration({
+              clientId: saved.client.id,
+              kind: "email",
+              summary: `Would email self-setup invite to ${email}`,
+              payload: { to: email, inviteUrl },
+            });
+            invite.sentToEmail = email;
+          }
+          store.saveSelfSetupInvite(invite);
+        }
+        invitePayload = {
+          inviteId: invite.id,
+          inviteUrl,
+          expiresAt: invite.expiresAt,
+        };
+      }
+      res.status(existing ? 200 : 201).json({ ...onboardingResponse(req, saved.client, saved.missing), ...invitePayload });
+    } catch (err) {
+      sendClientError(res, err);
+    }
+  });
+
+  app.get("/api/onboard/invites", (_req, res) => {
+    res.json({
+      invites: store.listSelfSetupInvites().map((invite) => ({
+        id: invite.id,
+        clientId: invite.clientId,
+        createdAt: invite.createdAt,
+        expiresAt: invite.expiresAt,
+        revokedAt: invite.revokedAt ?? null,
+        submittedAt: invite.submittedAt ?? null,
+        active: inviteIsActive(invite, nowProvider()),
+      })),
+    });
+  });
+
+  app.post("/api/onboard/invites", async (req, res) => {
+    try {
+      const body = clientBody(req);
+      let client = body.clientId ? store.getClient(String(body.clientId)) : undefined;
+      if (body.clientId && !client) {
+        res.status(404).json({ error: "That client could not be found." });
+        return;
+      }
+      if (!client) {
+        const saved = saveOnboardingClient({
+          body: { companyName: body.companyName || "New client", preset: body.preset || "general-shop" },
+          forceDraft: true,
+        });
+        client = saved.client;
+      } else if (clientIsLive(client) && client.onboardingStatus !== "draft") {
+        // Existing live clients can still receive a self-setup invite for edits, but stay live until Peter decides.
+      }
+      if (!clientIsLive(client) || client.onboardingStatus === "draft") {
+        client.onboardingStatus = "draft";
+        store.upsertClient(client);
+      }
+      const hours = Number(body.expiresInHours);
+      const invite = createInviteForClient(client, Number.isFinite(hours) ? hours : undefined);
+      const inviteUrl = invitePublicUrl(req, invite.token);
+      const phoneRaw = body.phone ?? body.invitePhone;
+      if (phoneRaw) {
+        const problem = friendlyUkPhoneError(phoneRaw, "mobile number");
+        if (problem) {
+          res.status(400).json({ error: problem });
+          return;
+        }
+        const phone = normaliseUkPhoneToE164(phoneRaw)!;
+        await runtimeForClient(client).sms.sendSms({
+          to: phone,
+          body: `Please set up your receptionist here: ${inviteUrl}`,
+          purpose: "setup_link",
+        });
+        invite.sentToPhone = phone;
+      }
+      const email = String(body.email ?? body.inviteEmail ?? "").trim();
+      if (email) {
+        store.logIntegration({
+          clientId: client.id,
+          kind: "email",
+          summary: `Would email self-setup invite to ${email}`,
+          payload: { to: email, inviteUrl },
+        });
+        invite.sentToEmail = email;
+      }
+      store.saveSelfSetupInvite(invite);
+      res.status(201).json({
+        ok: true,
+        clientId: client.id,
+        inviteId: invite.id,
+        inviteUrl,
+        expiresAt: invite.expiresAt,
+        status: clientIsLive(client) ? "live" : "draft",
+      });
+    } catch (err) {
+      sendClientError(res, err);
+    }
+  });
+
+  app.post("/api/onboard/invites/:id/revoke", (req, res) => {
+    const invite = store.getSelfSetupInvite(String(req.params.id ?? ""));
+    if (!invite) {
+      res.status(404).json({ error: "That invite could not be found." });
+      return;
+    }
+    invite.revokedAt = nowProvider().toISOString();
+    store.saveSelfSetupInvite(invite);
+    res.json({ ok: true, inviteId: invite.id, revokedAt: invite.revokedAt });
+  });
+
+  app.get("/api/onboard/:id", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const missing = collectMissingFields(progressFromClient(client));
+    res.json(onboardingResponse(req, client, missing));
+  });
+
+  app.post("/api/clients/:id/go-live", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    const missing = collectMissingFields(progressFromClient(client));
+    if (missing.length > 0) {
+      res.status(400).json({
+        error: "Please finish the missing details before going live.",
+        missing,
+      });
+      return;
+    }
+    client.onboardingStatus = "live";
+    client.reviewStatus = undefined;
+    client.wentLiveAt = nowProvider().toISOString();
+    client.updatedAt = client.wentLiveAt;
+    store.upsertClient(client);
+    invalidateRuntime(client.id);
+    res.json({
+      ok: true,
+      status: "live",
+      clientId: client.id,
+      client,
+    });
+  });
+
+  app.post("/api/clients/:id/undo-go-live", (req, res) => {
+    const client = store.getClient(String(req.params.id ?? ""));
+    if (!client) {
+      res.status(404).json({ error: "That client could not be found." });
+      return;
+    }
+    if (client.isDefault) {
+      res.status(400).json({ error: "The original default client stays live." });
+      return;
+    }
+    if (client.onboardingStatus !== "live") {
+      res.status(400).json({ error: "Only a client switched on with Go live can be undone." });
+      return;
+    }
+    client.onboardingStatus = "draft";
+    client.updatedAt = nowProvider().toISOString();
+    store.upsertClient(client);
+    invalidateRuntime(client.id);
+    res.json({
+      ok: true,
+      status: "draft",
+      clientId: client.id,
+      client,
+    });
+  });
+
+  app.get("/self-setup/:token", (req, res) => {
+    if (!guardSelfSetup(req, res)) return;
+    const result = readActiveInvite(String(req.params.token ?? ""));
+    if ("error" in result) {
+      res.status(result.status).type("text/html").send(renderSelfSetupHtml({ token: "", error: result.error }));
+      return;
+    }
+    res.type("text/html").send(
+      renderSelfSetupHtml({
+        token: result.invite.token,
+        companyName: result.client.config.companyName,
+      })
+    );
+  });
+
+  app.get("/api/self-setup/:token", (req, res) => {
+    if (!guardSelfSetup(req, res)) return;
+    const result = readActiveInvite(String(req.params.token ?? ""));
+    if ("error" in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      client: publicSelfSetupClient(result.client),
+      presets: presetChoices(),
+      calendarConnected: Boolean(store.getCalendarConnection(result.client.id)),
+    });
+  });
+
+  app.post("/api/self-setup/:token", (req, res) => {
+    if (!guardSelfSetup(req, res)) return;
+    const result = readActiveInvite(String(req.params.token ?? ""));
+    if ("error" in result) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    try {
+      const body = clientBody(req);
+      delete body.clientId;
+      delete body.twilioNumber;
+      const saved = saveOnboardingClient({
+        body,
+        existing: result.client,
+        forceDraft: result.client.onboardingStatus === "draft" || !clientIsLive(result.client),
+      });
+      if (body.submit === true || body.submit === "true") {
+        if (saved.missing.length > 0) {
+          res.status(400).json({
+            error: saved.missing[0]?.question || "Please finish the missing details.",
+            missing: saved.missing,
+            client: publicSelfSetupClient(saved.client),
+          });
+          return;
+        }
+        if (saved.client.onboardingStatus === "draft" || !clientIsLive(result.client)) {
+          saved.client.onboardingStatus = "draft";
+        }
+        saved.client.reviewStatus = "awaiting_review";
+        saved.client.updatedAt = nowProvider().toISOString();
+        store.upsertClient(saved.client);
+        result.invite.submittedAt = saved.client.updatedAt;
+        store.saveSelfSetupInvite(result.invite);
+      }
+      res.json({
+        ok: true,
+        complete: saved.missing.length === 0,
+        status: "draft",
+        reviewStatus: saved.client.reviewStatus ?? null,
+        missing: saved.missing,
+        client: publicSelfSetupClient(saved.client),
+      });
+    } catch (err) {
+      sendClientError(res, err);
+    }
+  });
+
+  const selfSetupCalendarStart = (provider: "google" | "outlook") => (req: Request, res: Response) => {
+    if (!guardSelfSetup(req, res)) return;
+    const result = readActiveInvite(String(req.params.token ?? ""));
+    if ("error" in result) {
+      res.status(result.status).type("text/html").send(`<p>${result.error}</p>`);
+      return;
+    }
+    const oauth = provider === "google" ? googleOAuthConfig() : microsoftOAuthConfig();
+    if (!oauth) {
+      res.type("text/html").send(`<p>${oauthSetupMessage(provider)}</p>`);
+      return;
+    }
+    const state = newOAuthState();
+    store.saveOAuthPending({
+      state,
+      clientId: result.client.id,
+      provider,
+      createdAt: nowProvider().toISOString(),
+      selfSetupToken: result.invite.token,
+    });
+    const redirectUri = oauthRedirectUri(requestOrigin(req, config.publicBaseUrl), provider);
+    const url =
+      provider === "google"
+        ? buildGoogleAuthUrl({ clientId: oauth.clientId, redirectUri, state })
+        : buildMicrosoftAuthUrl({ clientId: oauth.clientId, redirectUri, state });
+    res.redirect(url);
+  };
+
+  app.get("/self-setup/:token/calendar/google", selfSetupCalendarStart("google"));
+  app.get("/self-setup/:token/calendar/outlook", selfSetupCalendarStart("outlook"));
 
   // 12. Laptop-friendly multi-client dashboard
   app.get("/dashboard", (req, res) => {

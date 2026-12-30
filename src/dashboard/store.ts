@@ -12,10 +12,12 @@ import type {
   OAuthPendingState,
   ProductTier,
   ResolvedConfig,
+  SelfSetupInvite,
   SpendStatus,
 } from "../types/index.js";
 import { toCompanyConfig } from "../config/loader.js";
 import { normaliseUkPhoneToE164, phonesMatch } from "../clients/phone.js";
+import { clientIsLive } from "../clients/onboarding.js";
 import {
   DEFAULT_SPAM_GUARD_ENABLED,
   isSpamCall,
@@ -51,6 +53,7 @@ export class ReceptionistStore {
     callbackQueue: [],
     integrationLogs: [],
     bookings: [],
+    selfSetupInvites: [],
   };
   private readonly filePath?: string;
   private readonly config: ResolvedConfig;
@@ -102,6 +105,7 @@ export class ReceptionistStore {
       callbackQueue: loaded.callbackQueue ?? [],
       integrationLogs: loaded.integrationLogs ?? [],
       bookings: loaded.bookings ?? [],
+      selfSetupInvites: loaded.selfSetupInvites ?? [],
     };
     if (opts.writeFile !== false) this.writeFileSnapshot();
   }
@@ -275,9 +279,13 @@ export class ReceptionistStore {
     return this.state.clients.find((c) => c.twilioNumber && phonesMatch(c.twilioNumber, normalised));
   }
 
+  clientIsLive(client: ClientProfile | undefined): boolean {
+    return clientIsLive(client);
+  }
+
   /**
    * Resolve which client should answer a call:
-   * 1. Dedicated Twilio number match on To/Called
+   * 1. Dedicated Twilio number match on To/Called (draft clients do not take real calls)
    * 2. Active demo client on the shared demo number
    * 3. Default seeded client / COMPANY_CONFIG_PATH fallback
    */
@@ -286,14 +294,17 @@ export class ReceptionistStore {
     sharedDemoNumber?: unknown
   ): {
     client: ClientProfile | undefined;
-    reason: "twilio_number" | "active_demo" | "default";
+    reason: "twilio_number" | "active_demo" | "default" | "draft_not_live";
   } {
     const dialled = normaliseUkPhoneToE164(dialledNumber);
     const shared = normaliseUkPhoneToE164(sharedDemoNumber);
     const isSharedDemoLine = Boolean(dialled && shared && dialled === shared);
     if (!isSharedDemoLine) {
       const byNumber = this.findClientByTwilioNumber(dialledNumber);
-      if (byNumber) return { client: byNumber, reason: "twilio_number" };
+      if (byNumber) {
+        if (!clientIsLive(byNumber)) return { client: byNumber, reason: "draft_not_live" };
+        return { client: byNumber, reason: "twilio_number" };
+      }
     }
     const demo = this.getActiveDemoClient();
     if (demo) return { client: demo, reason: "active_demo" };
@@ -342,6 +353,11 @@ export class ReceptionistStore {
     if (!client) return { ok: false, error: "That client could not be found." };
     if (client.isDefault) return { ok: false, error: "The original default client cannot be deleted." };
     this.state.clients = this.state.clients.filter((c) => c.id !== id);
+    this.state.selfSetupInvites = (this.state.selfSetupInvites ?? []).map((invite) =>
+      invite.clientId === id && !invite.revokedAt
+        ? { ...invite, revokedAt: new Date().toISOString() }
+        : invite
+    );
     if (this.state.activeDemoClientId === id) {
       this.state.activeDemoClientId = this.getDefaultClient()?.id ?? null;
     }
@@ -579,6 +595,36 @@ export class ReceptionistStore {
     return this.listBookings(clientId).find(
       (row) => row.callerPhone === callerPhone && row.status !== "cancelled"
     );
+  }
+
+  listSelfSetupInvites(): SelfSetupInvite[] {
+    return [...(this.state.selfSetupInvites ?? [])];
+  }
+
+  getSelfSetupInviteByToken(token: string): SelfSetupInvite | undefined {
+    const value = token.trim();
+    if (!value) return undefined;
+    return (this.state.selfSetupInvites ?? []).find((invite) => invite.token === value);
+  }
+
+  getSelfSetupInvite(id: string): SelfSetupInvite | undefined {
+    return (this.state.selfSetupInvites ?? []).find((invite) => invite.id === id);
+  }
+
+  saveSelfSetupInvite(invite: SelfSetupInvite): SelfSetupInvite {
+    this.state.selfSetupInvites = this.state.selfSetupInvites ?? [];
+    const idx = this.state.selfSetupInvites.findIndex((row) => row.id === invite.id);
+    if (idx >= 0) this.state.selfSetupInvites[idx] = invite;
+    else this.state.selfSetupInvites.unshift(invite);
+    this.persist();
+    return invite;
+  }
+
+  revokeInvitesForClient(clientId: string, nowIso: string): void {
+    this.state.selfSetupInvites = (this.state.selfSetupInvites ?? []).map((invite) =>
+      invite.clientId === clientId && !invite.revokedAt ? { ...invite, revokedAt: nowIso } : invite
+    );
+    this.persist();
   }
 
   getSpendStatus(now = new Date()): SpendStatus {
