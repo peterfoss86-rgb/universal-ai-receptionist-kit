@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { BookingRecord, ResolvedConfig } from "../types/index.js";
+import { hoursForDay } from "../clients/hours.js";
 
 export interface SlotCandidate {
   startIso: string;
@@ -65,12 +66,13 @@ export class MockCalendarAdapter implements CalendarAdapter {
     const [year, month, day] = dateYmd.split("-").map(Number);
     if (!year || !month || !day) return [];
     const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
-    if (!this.config.businessHours.days.includes(weekday)) {
+    const window = hoursForDay(this.config.businessHours, weekday);
+    if (!window) {
       return [];
     }
 
-    const [startH, startM] = this.config.businessHours.start.split(":").map(Number);
-    const [endH, endM] = this.config.businessHours.end.split(":").map(Number);
+    const [startH, startM] = window.start.split(":").map(Number);
+    const [endH, endM] = window.end.split(":").map(Number);
 
     const activeDayBookings = Array.from(this.bookings.values()).filter(
       (b) => b.status !== "cancelled" && b.startIso.startsWith(dateYmd)

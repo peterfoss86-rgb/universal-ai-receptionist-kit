@@ -16,10 +16,12 @@ import {
 } from "./extras.js";
 import type { ClientExtras } from "../types/index.js";
 import { parseStaffDiaries } from "./staffDiaries.js";
+import { tryParseOpeningHours } from "./hours.js";
 
 export interface SimpleServiceInput {
   name?: unknown;
   price?: unknown;
+  priceNote?: unknown;
   duration?: unknown;
   durationMinutes?: unknown;
   fixedPriceGbp?: unknown;
@@ -160,6 +162,8 @@ function expandDayRange(start: number, end: number): number[] {
 }
 
 export function parseOpeningHours(raw: unknown, fallback: BusinessHoursWindow): BusinessHoursWindow {
+  const parsed = tryParseOpeningHours(raw);
+  if (parsed.ok) return parsed.hours;
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const obj = raw as { days?: unknown; start?: unknown; end?: unknown };
     const days = Array.isArray(obj.days)
@@ -169,42 +173,30 @@ export function parseOpeningHours(raw: unknown, fallback: BusinessHoursWindow): 
     const end = parseClock(asTrimmed(obj.end)) ?? fallback.end;
     return { days: days.length > 0 ? days : fallback.days, start, end };
   }
-
-  const text = asTrimmed(raw);
-  if (!text) return fallback;
-
-  const timeMatch = text.match(
-    /(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*(?:-|–|to)\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)/i
-  );
-  const start = timeMatch ? parseClock(timeMatch[1]) ?? fallback.start : fallback.start;
-  const end = timeMatch ? parseClock(timeMatch[2]) ?? fallback.end : fallback.end;
-
-  const lower = text.toLowerCase();
-  let days = fallback.days;
-  if (/\b(every\s*day|daily|7\s*days|mon(?:day)?\s*(?:-|–|to)\s*sun(?:day)?)\b/.test(lower)) {
-    days = [0, 1, 2, 3, 4, 5, 6];
-  } else {
-    const range = lower.match(
-      /\b(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?)\s*(?:-|–|to)\s*(sun(?:day)?|mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:rs|rsday)?|fri(?:day)?|sat(?:urday)?)\b/
-    );
-    if (range) {
-      const startDay = DAY_INDEX[range[1]];
-      const endDay = DAY_INDEX[range[2]];
-      if (startDay !== undefined && endDay !== undefined) {
-        days = expandDayRange(startDay, endDay);
-      }
-    }
-  }
-
-  return { days, start, end };
+  return fallback;
 }
 
 function parsePrice(raw: unknown): number | undefined {
   if (typeof raw === "number" && Number.isFinite(raw)) return Math.max(0, raw);
-  const text = asTrimmed(raw).replace(/[£,]/g, "");
+  const original = asTrimmed(raw);
+  if (!original) return undefined;
+  const fromMatch = original.match(/from\s*£?\s*(\d+(?:\.\d+)?)/i);
+  if (fromMatch) return Math.max(0, Number(fromMatch[1]));
+  const text = original.replace(/[£,]/g, "");
   if (!text) return undefined;
   const num = Number(text);
   return Number.isFinite(num) ? Math.max(0, num) : undefined;
+}
+
+function parsePriceNote(row: SimpleServiceInput): string | undefined {
+  const explicit = asTrimmed(row.priceNote);
+  if (explicit) return explicit;
+  const priceText = asTrimmed(row.price);
+  if (!priceText) return undefined;
+  if (parsePrice(priceText) !== undefined && /^£?\s*\d+(?:\.\d+)?$/.test(priceText.replace(/,/g, ""))) {
+    return undefined;
+  }
+  return priceText;
 }
 
 function parseDuration(raw: unknown, fallback: number): number {
@@ -232,11 +224,13 @@ export function parseServices(raw: unknown, fallback: ServiceOffering[]): Servic
     if (usedIds.has(id)) id = `${id}-${services.length + 1}`;
     usedIds.add(id);
     const price = parsePrice(row.price ?? row.fixedPriceGbp);
+    const priceNote = parsePriceNote(row);
     services.push({
       id,
       name,
       durationMinutes: parseDuration(row.duration ?? row.durationMinutes, 60),
       ...(price !== undefined ? { fixedPriceGbp: price } : {}),
+      ...(priceNote ? { priceNote } : {}),
     });
   }
   return services.length > 0 ? services : fallback.map((s) => ({ ...s }));

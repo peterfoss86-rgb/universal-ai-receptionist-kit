@@ -17,6 +17,24 @@ export interface ForwardingGuide {
   cancelCode: string;
   seconds: number;
   landlineNote: string;
+  needsOwnNumber?: boolean;
+  message?: string;
+}
+
+export function emptyForwardingGuide(seconds = 20): ForwardingGuide {
+  return {
+    twilioNumber: "",
+    displayNumber: "",
+    noAnswerCode: "",
+    busyCode: "",
+    unreachableCode: "",
+    cancelCode: "",
+    seconds,
+    landlineNote:
+      "Landlines and VoIP providers set call forwarding in their own portal or app, not with these phone codes.",
+    needsOwnNumber: true,
+    message: "This client needs its own UK Twilio number before forwarding codes can be shown.",
+  };
 }
 
 function digitsForGsm(e164: string): string {

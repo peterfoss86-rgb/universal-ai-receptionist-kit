@@ -1,4 +1,5 @@
 import type { CallOperatingMode, ResolvedConfig } from "../types/index.js";
+import { hoursForDay } from "../clients/hours.js";
 
 export interface OverrideState {
   active: boolean;
@@ -121,12 +122,13 @@ export class CallModeManager {
     };
     const dayNum = dayMap[weekdayStr] ?? 1;
 
-    if (!config.businessHours.days.includes(dayNum)) {
+    const window = hoursForDay(config.businessHours, dayNum);
+    if (!window) {
       return false;
     }
 
-    const [startH, startM] = config.businessHours.start.split(":").map(Number);
-    const [endH, endM] = config.businessHours.end.split(":").map(Number);
+    const [startH, startM] = window.start.split(":").map(Number);
+    const [endH, endM] = window.end.split(":").map(Number);
     const nowMins = hour * 60 + minute;
     const startMins = startH * 60 + startM;
     const endMins = endH * 60 + endM;

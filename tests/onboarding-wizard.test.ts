@@ -171,7 +171,7 @@ describe("Guided onboarding wizard, draft gating, and self-setup invites", () =>
       body: new URLSearchParams({ From: "+447700900303", To: "+441634555111", CallSid: "CA_LIVE" }),
     }).then((r) => r.text());
     expect(afterLive).not.toContain("not switched on yet");
-    expect(afterLive).toContain("+447700900124");
+    expect(afterLive).toContain("Harbour Dental Care");
 
     const undone = await fetch(`${baseUrl}/api/clients/${created.clientId}/undo-go-live`, { method: "POST" }).then((r) => r.json()) as {
       status: string;
@@ -264,7 +264,11 @@ describe("Guided onboarding wizard, draft gating, and self-setup invites", () =>
     const dash = await fetch(`${baseUrl}/dashboard`).then((r) => r.text());
     expect(dash).toContain("Awaiting your review");
 
-    const live = await fetch(`${baseUrl}/api/clients/${first.clientId}/go-live`, { method: "POST" }).then((r) => r.json()) as {
+    const live = await fetch(`${baseUrl}/api/clients/${first.clientId}/go-live`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ allowNoNumber: true }),
+    }).then((r) => r.json()) as {
       status: string;
       client: { reviewStatus?: string };
     };

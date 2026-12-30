@@ -10,7 +10,8 @@ import type {
 import { hydrateCompanyConfig, parseOpeningHours, parseServices, resolvePreset } from "./hydrate.js";
 import { friendlyUkPhoneError, normaliseUkPhoneToE164 } from "./phone.js";
 import { defaultPreset, findPreset, TRADE_PRESETS } from "./presets.js";
-import { buildForwardingGuide, type ForwardingGuide } from "../dashboard/goLive.js";
+import { tryParseOpeningHours } from "./hours.js";
+import { buildForwardingGuide, emptyForwardingGuide, type ForwardingGuide } from "../dashboard/goLive.js";
 
 export const PLACEHOLDER_OWNER_MOBILE = "07700900000";
 export const DEFAULT_RING_FIRST_SECONDS = 20;
@@ -35,6 +36,7 @@ export interface OnboardingInput {
   greeting?: unknown;
   services?: unknown;
   ringFirstSeconds?: unknown;
+  ringFirstEnabled?: unknown;
   twilioNumber?: unknown;
   productTier?: unknown;
 }
@@ -104,6 +106,13 @@ export function mergeWizardProgress(
   if (input.ringFirstSeconds !== undefined && input.ringFirstSeconds !== "") {
     next.ringFirstSeconds = parseRingFirstSeconds(input.ringFirstSeconds, next.ringFirstSeconds ?? DEFAULT_RING_FIRST_SECONDS);
   }
+  if (input.ringFirstEnabled !== undefined && input.ringFirstEnabled !== "") {
+    const raw = String(input.ringFirstEnabled).trim().toLowerCase();
+    next.ringFirstEnabled = input.ringFirstEnabled === true || raw === "true" || raw === "1" || raw === "yes" || raw === "on";
+    if (input.ringFirstEnabled === false || raw === "false" || raw === "0" || raw === "no" || raw === "off") {
+      next.ringFirstEnabled = false;
+    }
+  }
   if (input.twilioNumber !== undefined) next.twilioNumber = asTrimmed(input.twilioNumber);
   const tier = asTrimmed(input.productTier);
   if (tier) next.productTier = tier as ProductTier;
@@ -121,6 +130,20 @@ export function collectMissingFields(progress: WizardProgress): MissingField[] {
       field: "preset",
       question: "What type of business is it? For example a salon, garage, clinic, restaurant, or local shop.",
     });
+  } else if (!findPreset(progress.preset)) {
+    missing.push({
+      field: "preset",
+      question: "That business type is not recognised. Please choose a type such as a salon, garage, clinic, restaurant, or local shop.",
+    });
+  }
+  if (progress.openingHours !== undefined && progress.openingHours !== "") {
+    const parsedHours = tryParseOpeningHours(progress.openingHours);
+    if (!parsedHours.ok) {
+      missing.push({
+        field: "openingHours",
+        question: "Those opening hours could not be read. Try something like Mon-Fri 08:00-18:00, Sat 09:00-13:00.",
+      });
+    }
   }
   const ownerProblem = friendlyUkPhoneError(progress.ownerMobile, "owner's mobile number");
   if (ownerProblem) {
@@ -165,6 +188,7 @@ export function progressFromClient(client: ClientProfile): WizardProgress {
     services: client.wizardProgress?.services || client.config.services,
     ringFirstSeconds:
       client.wizardProgress?.ringFirstSeconds ?? extras.ringFirstSeconds ?? DEFAULT_RING_FIRST_SECONDS,
+    ringFirstEnabled: client.wizardProgress?.ringFirstEnabled ?? extras.ringFirstEnabled,
     twilioNumber: client.wizardProgress?.twilioNumber || client.twilioNumber,
     productTier: client.wizardProgress?.productTier || client.productTier,
     ...client.wizardProgress,
@@ -177,7 +201,10 @@ export function hydrateDraftConfig(params: {
   existing?: CompanyConfig;
   sharedTwilioNumber: string;
 }): CompanyConfig {
-  const preset = findPreset(params.progress.preset) ?? defaultPreset();
+  const preset =
+    findPreset(params.progress.preset) ??
+    findPreset(params.existing?.industryPack) ??
+    defaultPreset();
   const companyName = asTrimmed(params.progress.companyName) || "New client";
   const ownerMobile =
     normaliseUkPhoneToE164(params.progress.ownerMobile) ??
@@ -202,13 +229,18 @@ export function hydrateDraftConfig(params: {
       ownerName: asTrimmed(params.progress.ownerName) || params.existing?.ownerName || "the owner",
       ownerPhone: ownerMobile,
       ownerMobile,
-      openingHours: params.progress.openingHours ?? params.existing?.businessHours ?? preset.openingHours,
+      openingHours:
+        params.progress.openingHours !== undefined && tryParseOpeningHours(params.progress.openingHours).ok
+          ? params.progress.openingHours
+          : params.existing?.businessHours ?? preset.openingHours,
       greeting,
       services: params.progress.services ?? params.existing?.services ?? preset.services,
       transferNumber: transfer,
       transferEnabled: true,
       ownerEmail: params.progress.ownerEmail,
-      ringFirstEnabled: true,
+      ...(params.progress.ringFirstEnabled !== undefined
+        ? { ringFirstEnabled: params.progress.ringFirstEnabled }
+        : {}),
       ringFirstSeconds,
       ringFirstNumber: transfer,
     },
@@ -252,10 +284,31 @@ export function publicSelfSetupClient(client: ClientProfile): Record<string, unk
     greeting: progress.greeting || "",
     services: progress.services || [],
     ringFirstSeconds: progress.ringFirstSeconds ?? DEFAULT_RING_FIRST_SECONDS,
+    ringFirstEnabled: progress.ringFirstEnabled ?? client.config.extras?.ringFirstEnabled ?? null,
     reviewStatus: client.reviewStatus ?? null,
     onboardingStatus: client.onboardingStatus ?? "draft",
     calendarProvider: client.config.calendar.provider,
   };
+}
+
+export function forwardingForClient(params: {
+  client: ClientProfile;
+  demoNumber: string;
+  activeDemoClientId?: string | null;
+  seconds?: number;
+}): ForwardingGuide {
+  const seconds =
+    params.seconds ??
+    params.client.config.extras?.ringFirstSeconds ??
+    params.client.wizardProgress?.ringFirstSeconds ??
+    DEFAULT_RING_FIRST_SECONDS;
+  if (params.client.twilioNumber) {
+    return { ...buildForwardingGuide(params.client.twilioNumber, seconds), needsOwnNumber: false };
+  }
+  if (params.activeDemoClientId && params.client.id === params.activeDemoClientId) {
+    return { ...buildForwardingGuide(params.demoNumber, seconds), needsOwnNumber: false };
+  }
+  return emptyForwardingGuide(seconds);
 }
 
 export function buildOnboardingCompletePayload(params: {
@@ -263,25 +316,30 @@ export function buildOnboardingCompletePayload(params: {
   origin: string;
   demoNumber: string;
   demoDisplay: string;
-}): OnboardingCompletePayload {
-  const seconds =
-    params.client.config.extras?.ringFirstSeconds ??
-    params.client.wizardProgress?.ringFirstSeconds ??
-    DEFAULT_RING_FIRST_SECONDS;
-  const number = params.client.twilioNumber || params.demoNumber;
+  activeDemoClientId?: string | null;
+}): OnboardingCompletePayload & { needsOwnNumber: boolean } {
+  const forwarding = forwardingForClient({
+    client: params.client,
+    demoNumber: params.demoNumber,
+    activeDemoClientId: params.activeDemoClientId,
+  });
+  const number = forwarding.twilioNumber || params.demoNumber;
   const token = params.client.goLive?.setupToken || "";
   const setupLinkUrl = token ? `${params.origin.replace(/\/+$/, "")}/setup/${token}` : "";
-  const testNumber = clientIsLive(params.client)
+  const testNumber = clientIsLive(params.client) && !forwarding.needsOwnNumber
     ? number
     : params.demoNumber;
-  const display = clientIsLive(params.client)
-    ? number
+  const display = clientIsLive(params.client) && !forwarding.needsOwnNumber
+    ? forwarding.displayNumber || number
     : params.demoDisplay;
-  const instructions = clientIsLive(params.client)
-    ? `Call ${display} to check the receptionist answers as ${params.client.config.companyName}.`
-    : `This client is not live yet. Tap Test Live on Demo Number, then call ${params.demoDisplay} to hear ${params.client.config.companyName}. After you tap Go live, forwarded calls can use ${number}.`;
+  const instructions = forwarding.needsOwnNumber
+    ? `This client needs its own UK Twilio number before forwarding codes can be shown. Meanwhile, tap Test Live on Demo Number, then call ${params.demoDisplay} to hear ${params.client.config.companyName}.`
+    : clientIsLive(params.client)
+      ? `Call ${display} to check the receptionist answers as ${params.client.config.companyName}.`
+      : `This client is not live yet. Tap Test Live on Demo Number, then call ${params.demoDisplay} to hear ${params.client.config.companyName}. After you tap Go live, forwarded calls can use ${number}.`;
   return {
-    forwarding: buildForwardingGuide(number, seconds),
+    forwarding,
+    needsOwnNumber: forwarding.needsOwnNumber === true,
     setupLinkUrl,
     testCall: {
       number: testNumber,
