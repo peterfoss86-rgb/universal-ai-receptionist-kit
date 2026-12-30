@@ -29,6 +29,20 @@ export function recordingEnabled(config: CompanyConfig | ResolvedConfig): boolea
   return clientExtras(config).recordingEnabled === true;
 }
 
+/** Explicit ring-first off or callMode ai_first skips the legacy owner overflow ring. */
+export function skipOwnerOverflowRing(config: CompanyConfig | ResolvedConfig): boolean {
+  const extras = clientExtras(config);
+  return extras.ringFirstEnabled === false || extras.callMode === "ai_first";
+}
+
+export function liveCalendarWritesEnabled(
+  config: CompanyConfig | ResolvedConfig,
+  calendarConnected: boolean
+): boolean {
+  if (!calendarConnected) return false;
+  return clientExtras(config).liveCalendarWrites !== false;
+}
+
 export function recordingRetentionDays(config: CompanyConfig | ResolvedConfig): number {
   const days = clientExtras(config).recordingRetentionDays;
   return typeof days === "number" && days > 0 ? days : config.retention.audioDays || 90;

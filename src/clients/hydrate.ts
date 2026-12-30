@@ -70,6 +70,8 @@ export interface SimpleClientInput {
   staffDiaries?: unknown;
   ownerEmail?: unknown;
   ringFirstEnabled?: unknown;
+  callMode?: unknown;
+  liveCalendarWrites?: unknown;
   ringFirstNumber?: unknown;
   ringFirstSeconds?: unknown;
   ringTone?: unknown;
@@ -500,7 +502,20 @@ function hydrateExtras(input: SimpleClientInput, existing?: ClientExtras): Clien
     reminderHoursBefore: Number(input.reminderHoursBefore ?? existing?.reminderHoursBefore ?? 24) || 24,
     staffDiaries: parseStaffDiaries(input.staffDiaries, existing?.staffDiaries),
     ownerEmail: asTrimmed(input.ownerEmail) || existing?.ownerEmail,
-    ringFirstEnabled: asBool(input.ringFirstEnabled, existing?.ringFirstEnabled === true),
+    ringFirstEnabled:
+      input.ringFirstEnabled !== undefined
+        ? asBool(input.ringFirstEnabled, false)
+        : existing?.ringFirstEnabled,
+    callMode:
+      asTrimmed(input.callMode).toLowerCase() === "ai_first"
+        ? "ai_first"
+        : asTrimmed(input.callMode).toLowerCase() === "overflow"
+          ? "overflow"
+          : existing?.callMode,
+    liveCalendarWrites:
+      input.liveCalendarWrites !== undefined
+        ? asBool(input.liveCalendarWrites, true)
+        : existing?.liveCalendarWrites,
     ringFirstNumber:
       normaliseUkPhoneToE164(asTrimmed(input.ringFirstNumber)) ??
       (input.ringFirstNumber !== undefined && !asTrimmed(input.ringFirstNumber)

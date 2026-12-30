@@ -192,6 +192,8 @@ export function renderDashboardHtml(params: {
             <p class="muted">${esc(industryLabel(client))} · ${esc(client.config.ownerName)}</p>
             <p class="muted">${esc(productLabel(client))}</p>
           </div>
+          ${client.reviewStatus === "awaiting_review" ? '<span class="badge badge-warn">Awaiting your review</span>' : ""}
+          ${client.onboardingStatus === "draft" ? '<span class="badge badge-warn">Draft — not live</span>' : ""}
           ${live ? '<span class="badge badge-live">Live on Demo Number</span>' : ""}
         </div>
         <p><strong>Phone line:</strong> ${numberLabel}</p>
@@ -303,11 +305,15 @@ export function renderDashboardHtml(params: {
     .forward-row code { font-size: 16px; word-break: break-all; }
     .client-card-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
-    input[type="text"], textarea, select { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 8px; font-size: 15px; }
+    input[type="text"], input[type="tel"], input[type="email"], input[type="time"], input[type="number"], textarea, select { width: 100%; box-sizing: border-box; padding: 10px; border: 1px solid #cbd5e0; border-radius: 8px; font-size: 15px; }
     .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
     .service-row { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 8px; margin-bottom: 8px; }
     .steps { display: grid; gap: 14px; }
     .step { border-left: 4px solid #2b6cb0; padding: 4px 0 4px 14px; }
+    .wizard-step { display: none; }
+    .wizard-step.active { display: block; }
+    .day-btn.active { background: #2b6cb0; color: #fff; }
+    .wizard-nav { position: sticky; bottom: 0; background: #fff; padding-top: 8px; }
     .banner { background: #ebf8ff; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
     #formStatus, #pageStatus { margin-top: 10px; font-weight: 600; overflow-wrap: anywhere; }
     @media (max-width: 720px) {
@@ -397,11 +403,83 @@ export function renderDashboardHtml(params: {
           <p class="muted">Add a shop in about a minute. No coding. Then test them live on ${esc(demoNumberDisplay)}.</p>
         </div>
         <button type="button" class="btn btn-primary" id="addClientBtn">+ Add New Client</button>
+        <button type="button" class="btn" id="inviteClientBtn">Invite customer to set up</button>
       </div>
       <div class="banner">
         Currently answering the demo number as: <strong id="activeDemoName">${esc(activeDemo?.config.companyName ?? config.companyName)}</strong>
       </div>
       <div id="clientGrid" class="client-grid">${clientCards}</div>
+    </div>
+
+    <div class="card" id="wizardCard" hidden>
+      <h2 id="wizardTitle">New client</h2>
+      <p class="muted" id="wizardStepLabel">Step 1 of 6</p>
+      <p class="muted">Tap through each step. Saving keeps this as a draft until you press Go live.</p>
+      <input type="hidden" id="wizardClientId" />
+      <section class="wizard-step active" data-wizard-step="1">
+        <h3>Business name and type</h3>
+        <label for="wizardCompanyName">Business name</label>
+        <input id="wizardCompanyName" type="text" placeholder="e.g. Harbour Dental Care" />
+        <label>Business type</label>
+        <div class="preset-row" id="wizardPresetRow">${presetButtons}</div>
+      </section>
+      <section class="wizard-step" data-wizard-step="2">
+        <h3>Opening hours</h3>
+        <p class="muted">Tap the days they are open, then set the times.</p>
+        <div class="preset-row" id="wizardDayRow"></div>
+        <div class="btn-row">
+          <button type="button" class="btn" id="wizardHoursWeekdays">Weekdays</button>
+          <button type="button" class="btn" id="wizardHoursSat">Weekdays + Saturday</button>
+          <button type="button" class="btn" id="wizardHoursAll">Every day</button>
+        </div>
+        <label for="wizardHoursStart">Opens</label>
+        <input id="wizardHoursStart" type="time" value="09:00" />
+        <label for="wizardHoursEnd">Closes</label>
+        <input id="wizardHoursEnd" type="time" value="17:30" />
+      </section>
+      <section class="wizard-step" data-wizard-step="3">
+        <h3>Services and prices</h3>
+        <p class="muted">Prices are optional.</p>
+        <div id="wizardServicesBox"></div>
+        <button type="button" class="btn" id="wizardAddServiceBtn">+ Add another service</button>
+      </section>
+      <section class="wizard-step" data-wizard-step="4">
+        <h3>Owner mobile and transfer number</h3>
+        <label for="wizardOwnerMobile">Owner's UK mobile</label>
+        <input id="wizardOwnerMobile" type="tel" placeholder="07700 900123" />
+        <label for="wizardTransferNumber">Transfer number</label>
+        <input id="wizardTransferNumber" type="tel" placeholder="Leave blank to use the owner mobile" />
+        <label for="wizardOwnerEmail">Owner email (optional)</label>
+        <input id="wizardOwnerEmail" type="email" placeholder="owner@example.co.uk" />
+      </section>
+      <section class="wizard-step" data-wizard-step="5">
+        <h3>Ring-first and greeting</h3>
+        <label for="wizardRingFirstSeconds">Ring first for (seconds)</label>
+        <input id="wizardRingFirstSeconds" type="number" min="5" max="60" value="20" />
+        <label for="wizardGreeting">Greeting</label>
+        <textarea id="wizardGreeting" rows="3"></textarea>
+        <p class="muted">The greeting must include the company name.</p>
+      </section>
+      <section class="wizard-step" data-wizard-step="6">
+        <h3>Review</h3>
+        <div id="wizardReview" class="muted"></div>
+      </section>
+      <section class="wizard-step" data-wizard-step="7">
+        <h3>Go live</h3>
+        <p>This client is saved as a draft. They will not take real calls until you press Go live.</p>
+        <div id="wizardGoLiveBox"></div>
+        <div class="btn-row">
+          <button type="button" class="btn" id="wizardTextOwnerBtn">Text setup link</button>
+          <button type="button" class="btn" id="wizardEmailOwnerBtn">Email setup link</button>
+          <button type="button" class="btn btn-live" id="wizardGoLiveBtn">Go live</button>
+        </div>
+      </section>
+      <div class="btn-row wizard-nav">
+        <button type="button" class="btn" id="wizardBackBtn">Back</button>
+        <button type="button" class="btn btn-primary" id="wizardNextBtn">Next</button>
+        <button type="button" class="btn" id="wizardCancelBtn">Cancel</button>
+      </div>
+      <div id="wizardStatus"></div>
     </div>
 
     <div class="card" id="clientFormCard" hidden>
@@ -516,6 +594,8 @@ export function renderDashboardHtml(params: {
         <label><input type="checkbox" id="missedCallTextBackEnabled" checked /> Missed-call text-back</label>
         <label><input type="checkbox" id="voicemailEnabled" /> Voicemail fallback if the AI cannot take the call</label>
         <label><input type="checkbox" id="ringFirstEnabled" /> Ring the business first: ring the owner or staff phone before the AI answers (off by default)</label>
+        <p class="muted">If this is off, the AI answers immediately and the owner's phone is not rung first.</p>
+        <label><input type="checkbox" id="liveCalendarWrites" checked /> Write bookings to the connected Google or Outlook calendar, even while texts and transfers stay in dry-run</label>
         <div class="form-grid">
           <div>
             <label for="ringFirstNumber">Ring-first phone (optional)</label>
@@ -718,11 +798,17 @@ export function renderDashboardHtml(params: {
           '<div class="client-card-top"><div><h3>' + escapeHtml(client.config.companyName) + '</h3>' +
           '<p class="muted">' + escapeHtml(industryLabel(client)) + " · " + escapeHtml(client.config.ownerName) + "</p>" +
           '<p class="muted">' + escapeHtml(client.productTier === "text_back" ? "Missed-Call Text-Back Kit" : "Managed AI Receptionist") + "</p></div>" +
+          (client.reviewStatus === "awaiting_review" ? '<span class="badge badge-warn">Awaiting your review</span>' : "") +
+          (client.onboardingStatus === "draft" ? '<span class="badge badge-warn">Draft — not live</span>' : "") +
           (live ? '<span class="badge badge-live">Live on Demo Number</span>' : "") +
           "</div>" +
           "<p><strong>Phone line:</strong> " + escapeHtml(numberLabel) + "</p>" +
           '<p class="muted">Hours: ' + escapeHtml((client.config.businessHours && client.config.businessHours.start) || "") + "–" + escapeHtml((client.config.businessHours && client.config.businessHours.end) || "") + "</p>" +
           '<div class="btn-row">' +
+          (client.onboardingStatus === "draft" ? '<button type="button" class="btn btn-primary" data-action="resume-wizard" data-id="' + escapeHtml(client.id) + '">Resume setup</button>' : "") +
+          (client.onboardingStatus === "draft" ? '<button type="button" class="btn btn-live" data-action="show-golive" data-id="' + escapeHtml(client.id) + '">Go live screen</button>' : "") +
+          (client.onboardingStatus === "live" ? '<button type="button" class="btn" data-action="undo-golive" data-id="' + escapeHtml(client.id) + '">Undo go live</button>' : "") +
+          '<button type="button" class="btn" data-action="invite-setup" data-id="' + escapeHtml(client.id) + '">Invite to self-setup</button>' +
           '<button type="button" class="btn" data-action="edit" data-id="' + escapeHtml(client.id) + '">Edit</button>' +
           '<button type="button" class="btn" data-action="confirm-forwarding" data-id="' + escapeHtml(client.id) + '">Mark forwarding done</button>' +
           '<button type="button" class="btn btn-primary" data-action="send-setup" data-id="' + escapeHtml(client.id) + '">Send setup link to client</button>' +
@@ -837,6 +923,7 @@ export function renderDashboardHtml(params: {
       document.getElementById("missedCallTextBackEnabled").checked = extras.missedCallTextBackEnabled !== false;
       document.getElementById("voicemailEnabled").checked = extras.voicemailEnabled === true;
       document.getElementById("ringFirstEnabled").checked = extras.ringFirstEnabled === true;
+      document.getElementById("liveCalendarWrites").checked = extras.liveCalendarWrites !== false;
       document.getElementById("ringFirstNumber").value = extras.ringFirstNumber || "";
       document.getElementById("ringFirstSeconds").value = extras.ringFirstSeconds != null ? String(extras.ringFirstSeconds) : "20";
       document.getElementById("ringTone").value = extras.ringTone || "uk";
@@ -882,6 +969,7 @@ export function renderDashboardHtml(params: {
       state.activeDemoClientId = json.activeDemoClientId || null;
       state.webhooks = json.webhooks || state.webhooks;
       state.goLive = json.goLive || [];
+      state.invites = json.invites || [];
       renderClients();
     }
 
@@ -911,7 +999,7 @@ export function renderDashboardHtml(params: {
       });
     }
 
-    document.getElementById("addClientBtn").addEventListener("click", () => openForm(null));
+    document.getElementById("addClientBtn").addEventListener("click", () => openWizard(null));
     document.getElementById("cancelFormBtn").addEventListener("click", () => {
       document.getElementById("clientFormCard").hidden = true;
     });
@@ -967,6 +1055,7 @@ export function renderDashboardHtml(params: {
         transferNumber: document.getElementById("transferNumber").value,
         voicemailEnabled: document.getElementById("voicemailEnabled").checked,
         ringFirstEnabled: document.getElementById("ringFirstEnabled").checked,
+        liveCalendarWrites: document.getElementById("liveCalendarWrites").checked,
         ringFirstNumber: document.getElementById("ringFirstNumber").value,
         ringFirstSeconds: document.getElementById("ringFirstSeconds").value,
         ringTone: document.getElementById("ringTone").value,
@@ -1077,6 +1166,41 @@ export function renderDashboardHtml(params: {
         if (client) openForm(client);
         return;
       }
+      if (action === "resume-wizard") {
+        const client = state.clients.find((c) => c.id === id);
+        if (client) openWizard(client);
+        return;
+      }
+      if (action === "show-golive") {
+        const client = state.clients.find((c) => c.id === id);
+        if (client) openWizard(client, 7);
+        return;
+      }
+      if (action === "undo-golive") {
+        const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/undo-go-live", { method: "POST", headers: authHeaders() });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not undo go live.", true);
+          return;
+        }
+        await refreshClients();
+        setStatus("pageStatus", "That client is a draft again and will not take real calls.");
+        return;
+      }
+      if (action === "invite-setup") {
+        const res = await fetch("/api/onboard/invites", {
+          method: "POST",
+          headers: authHeaders(),
+          body: JSON.stringify({ clientId: id }),
+        });
+        const json = await res.json();
+        if (!res.ok) {
+          setStatus("pageStatus", json.error || "Could not create that invite.", true);
+          return;
+        }
+        setStatus("pageStatus", "Self-setup link: " + json.inviteUrl);
+        return;
+      }
       if (action === "set-demo") {
         const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/set-demo", { method: "POST", headers: authHeaders() });
         const json = await res.json();
@@ -1124,6 +1248,237 @@ export function renderDashboardHtml(params: {
         await refreshClients();
         setStatus("pageStatus", "Client deleted.");
       }
+    });
+
+    const wizardDays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let wizardStep = 1;
+    let wizardSelectedDays = [1, 2, 3, 4, 5];
+    let wizardPresetId = "";
+
+    function setWizardStatus(message, isError) {
+      setStatus("wizardStatus", message, isError);
+    }
+
+    function renderWizardDays() {
+      const row = document.getElementById("wizardDayRow");
+      if (!row) return;
+      row.innerHTML = wizardDays.map((name, idx) =>
+        '<button type="button" class="btn day-btn' + (wizardSelectedDays.indexOf(idx) >= 0 ? " active" : "") + '" data-wizard-day="' + idx + '">' + name + "</button>"
+      ).join("");
+    }
+
+    function addWizardServiceRow(service) {
+      const box = document.getElementById("wizardServicesBox");
+      const row = document.createElement("div");
+      row.className = "service-row";
+      row.innerHTML = '<input type="text" class="wiz-svc-name" placeholder="Service name" />' +
+        '<input type="text" class="wiz-svc-price" placeholder="Price £ (optional)" />' +
+        '<input type="text" class="wiz-svc-duration" placeholder="Minutes" />' +
+        '<button type="button" class="btn btn-danger wiz-svc-remove">Remove</button>';
+      row.querySelector(".wiz-svc-name").value = service && service.name ? service.name : "";
+      row.querySelector(".wiz-svc-price").value = service && service.fixedPriceGbp != null ? String(service.fixedPriceGbp) : (service && service.price != null ? String(service.price) : "");
+      row.querySelector(".wiz-svc-duration").value = service && (service.durationMinutes || service.duration) ? String(service.durationMinutes || service.duration) : "60";
+      row.querySelector(".wiz-svc-remove").addEventListener("click", () => row.remove());
+      box.appendChild(row);
+    }
+
+    function readWizardServices() {
+      return Array.from(document.querySelectorAll("#wizardServicesBox .service-row")).map((row) => ({
+        name: row.querySelector(".wiz-svc-name").value,
+        price: row.querySelector(".wiz-svc-price").value,
+        duration: row.querySelector(".wiz-svc-duration").value,
+      })).filter((row) => row.name.trim());
+    }
+
+    function applyWizardPreset(presetId) {
+      const preset = state.presets.find((p) => p.id === presetId);
+      if (!preset) return;
+      wizardPresetId = preset.id;
+      document.querySelectorAll("#wizardPresetRow .preset-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.preset === preset.id));
+      wizardSelectedDays = (preset.openingHours && preset.openingHours.days) || [1, 2, 3, 4, 5];
+      document.getElementById("wizardHoursStart").value = (preset.openingHours && preset.openingHours.start) || "09:00";
+      document.getElementById("wizardHoursEnd").value = (preset.openingHours && preset.openingHours.end) || "17:30";
+      renderWizardDays();
+      document.getElementById("wizardServicesBox").innerHTML = "";
+      (preset.services || []).forEach(addWizardServiceRow);
+      const name = document.getElementById("wizardCompanyName").value || "the business";
+      document.getElementById("wizardGreeting").value = (preset.greeting || "").replace("{{companyName}}", name);
+    }
+
+    function wizardPayload() {
+      return {
+        clientId: document.getElementById("wizardClientId").value || undefined,
+        companyName: document.getElementById("wizardCompanyName").value,
+        preset: wizardPresetId,
+        openingHours: {
+          days: wizardSelectedDays,
+          start: document.getElementById("wizardHoursStart").value,
+          end: document.getElementById("wizardHoursEnd").value,
+        },
+        services: readWizardServices(),
+        ownerMobile: document.getElementById("wizardOwnerMobile").value,
+        transferNumber: document.getElementById("wizardTransferNumber").value,
+        ownerEmail: document.getElementById("wizardOwnerEmail").value,
+        ringFirstSeconds: document.getElementById("wizardRingFirstSeconds").value,
+        greeting: document.getElementById("wizardGreeting").value,
+      };
+    }
+
+    function fillWizardReview() {
+      const data = wizardPayload();
+      document.getElementById("wizardReview").innerHTML =
+        "<p><strong>" + escapeHtml(data.companyName || "New client") + "</strong></p>" +
+        "<p>Hours: " + escapeHtml(data.openingHours.start) + "–" + escapeHtml(data.openingHours.end) + "</p>" +
+        "<p>Mobile: " + escapeHtml(data.ownerMobile || "not set") + "</p>" +
+        "<p>Transfer: " + escapeHtml(data.transferNumber || data.ownerMobile || "not set") + "</p>" +
+        "<p>Greeting: " + escapeHtml(data.greeting || "") + "</p>";
+    }
+
+    function renderWizardGoLive(json) {
+      const fwd = json.forwarding || {};
+      const tap = (code, label) => code ? '<div class="forward-row"><div><strong>' + escapeHtml(label) + '</strong><br><code>' + escapeHtml(code) + '</code></div><div class="btn-row"><a class="btn btn-primary" href="tel:' + encodeURIComponent(code) + '">Tap to dial</a><button type="button" class="btn btn-copy" data-copy="' + escapeHtml(code) + '">Copy</button></div></div>' : "";
+      document.getElementById("wizardGoLiveBox").innerHTML =
+        tap(fwd.noAnswerCode, "Forward when there is no answer") +
+        tap(fwd.busyCode, "Forward when the line is busy") +
+        tap(fwd.unreachableCode, "Forward when the phone is unreachable") +
+        tap(fwd.cancelCode, "Cancel all forwarding") +
+        "<p>" + escapeHtml((json.testCall && json.testCall.instructions) || "") + "</p>" +
+        (json.setupLinkUrl ? '<p class="muted">Setup link: ' + escapeHtml(json.setupLinkUrl) + "</p>" : "");
+    }
+
+    function showWizardStep(step) {
+      wizardStep = step;
+      document.querySelectorAll(".wizard-step").forEach((panel) => panel.classList.toggle("active", Number(panel.dataset.wizardStep) === wizardStep));
+      document.getElementById("wizardStepLabel").textContent = wizardStep <= 6 ? ("Step " + wizardStep + " of 6") : "Go live";
+      document.getElementById("wizardBackBtn").hidden = wizardStep === 1 || wizardStep === 7;
+      document.getElementById("wizardNextBtn").hidden = wizardStep === 7;
+      document.getElementById("wizardNextBtn").textContent = wizardStep === 6 ? "Save draft" : "Next";
+      if (wizardStep === 6) fillWizardReview();
+    }
+
+    function openWizard(client, step) {
+      document.getElementById("wizardCard").hidden = false;
+      document.getElementById("clientFormCard").hidden = true;
+      document.getElementById("wizardTitle").textContent = client ? "Resume setup" : "New client";
+      document.getElementById("wizardClientId").value = client ? client.id : "";
+      document.getElementById("wizardCompanyName").value = client ? client.config.companyName : "";
+      document.getElementById("wizardOwnerMobile").value = client && client.config.ownerMobile !== "+447700900000" ? client.config.ownerMobile : "";
+      document.getElementById("wizardTransferNumber").value = (client && client.config.extras && client.config.extras.transferNumber) || "";
+      document.getElementById("wizardOwnerEmail").value = (client && client.config.extras && client.config.extras.ownerEmail) || "";
+      document.getElementById("wizardRingFirstSeconds").value = (client && client.config.extras && client.config.extras.ringFirstSeconds) || 20;
+      document.getElementById("wizardGreeting").value = client ? client.config.greetingTemplate : "";
+      wizardPresetId = "";
+      document.querySelectorAll("#wizardPresetRow .preset-btn").forEach((btn) => btn.classList.remove("active"));
+      if (client && client.config.businessHours) {
+        wizardSelectedDays = client.config.businessHours.days || [1, 2, 3, 4, 5];
+        document.getElementById("wizardHoursStart").value = client.config.businessHours.start || "09:00";
+        document.getElementById("wizardHoursEnd").value = client.config.businessHours.end || "17:30";
+      } else {
+        wizardSelectedDays = [1, 2, 3, 4, 5];
+      }
+      renderWizardDays();
+      document.getElementById("wizardServicesBox").innerHTML = "";
+      ((client && client.config.services) || [{}]).forEach(addWizardServiceRow);
+      setWizardStatus("");
+      showTab("clients");
+      showWizardStep(step || 1);
+      if (step === 7 && client) {
+        fetch("/api/onboard/" + encodeURIComponent(client.id), { headers: authHeaders() })
+          .then((res) => res.json())
+          .then((json) => renderWizardGoLive(json));
+      }
+    }
+
+    document.getElementById("wizardPresetRow").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-preset]");
+      if (btn) applyWizardPreset(btn.dataset.preset);
+    });
+    document.getElementById("wizardDayRow").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-wizard-day]");
+      if (!btn) return;
+      const day = Number(btn.dataset.wizardDay);
+      wizardSelectedDays = wizardSelectedDays.indexOf(day) >= 0 ? wizardSelectedDays.filter((d) => d !== day) : wizardSelectedDays.concat([day]).sort();
+      renderWizardDays();
+    });
+    document.getElementById("wizardHoursWeekdays").addEventListener("click", () => { wizardSelectedDays = [1, 2, 3, 4, 5]; renderWizardDays(); });
+    document.getElementById("wizardHoursSat").addEventListener("click", () => { wizardSelectedDays = [1, 2, 3, 4, 5, 6]; renderWizardDays(); });
+    document.getElementById("wizardHoursAll").addEventListener("click", () => { wizardSelectedDays = [0, 1, 2, 3, 4, 5, 6]; renderWizardDays(); });
+    document.getElementById("wizardAddServiceBtn").addEventListener("click", () => addWizardServiceRow({}));
+    document.getElementById("wizardCancelBtn").addEventListener("click", () => {
+      document.getElementById("wizardCard").hidden = true;
+    });
+    document.getElementById("wizardBackBtn").addEventListener("click", () => showWizardStep(Math.max(1, wizardStep - 1)));
+    document.getElementById("wizardNextBtn").addEventListener("click", async () => {
+      const payload = wizardPayload();
+      const res = await fetch("/api/onboard", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setWizardStatus(json.error || "Please check those details.", true);
+        return;
+      }
+      document.getElementById("wizardClientId").value = json.clientId;
+      if (wizardStep < 6) {
+        showWizardStep(wizardStep + 1);
+        setWizardStatus("");
+        return;
+      }
+      if (!json.complete) {
+        setWizardStatus((json.missing && json.missing[0] && json.missing[0].question) || "Please finish the missing details.", true);
+        return;
+      }
+      await refreshClients();
+      renderWizardGoLive(json);
+      showWizardStep(7);
+      setWizardStatus("Saved as a draft. Press Go live only when you are ready.");
+    });
+    document.getElementById("wizardGoLiveBtn").addEventListener("click", async () => {
+      const id = document.getElementById("wizardClientId").value;
+      const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/go-live", { method: "POST", headers: authHeaders() });
+      const json = await res.json();
+      if (!res.ok) {
+        setWizardStatus(json.error || "Could not go live.", true);
+        return;
+      }
+      await refreshClients();
+      setWizardStatus("This client is now live.");
+    });
+    document.getElementById("wizardTextOwnerBtn").addEventListener("click", async () => {
+      const id = document.getElementById("wizardClientId").value;
+      const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/send-setup-link", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ channel: "sms" }),
+      });
+      const json = await res.json();
+      setWizardStatus(res.ok ? ("Setup link " + (json.smsDryRun ? "logged in dry-run" : "sent") + ": " + json.setupUrl) : (json.error || "Could not text the setup link."), !res.ok);
+    });
+    document.getElementById("wizardEmailOwnerBtn").addEventListener("click", async () => {
+      const id = document.getElementById("wizardClientId").value;
+      const res = await fetch("/api/clients/" + encodeURIComponent(id) + "/send-setup-link", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ channel: "email" }),
+      });
+      const json = await res.json();
+      setWizardStatus(res.ok ? ("Setup link emailed: " + json.setupUrl) : (json.error || "Could not email the setup link."), !res.ok);
+    });
+    document.getElementById("inviteClientBtn").addEventListener("click", async () => {
+      const res = await fetch("/api/onboard/invites", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({}),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setStatus("pageStatus", json.error || "Could not create that invite.", true);
+        return;
+      }
+      await refreshClients();
+      setStatus("pageStatus", "Self-setup link: " + json.inviteUrl);
     });
   </script>
 </body>

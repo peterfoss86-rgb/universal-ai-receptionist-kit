@@ -5,6 +5,7 @@ import { createCalendarAdapter, type CalendarAdapter } from "../integrations/cal
 import { StaffDiaryCalendarAdapter } from "../integrations/staffCalendar.js";
 import { staffDiariesFromExtras } from "./staffDiaries.js";
 import { resolveCalendarAccessToken } from "../integrations/calendarAuth.js";
+import { liveCalendarWritesEnabled } from "./extras.js";
 import { createFsmAdapter, type FsmAdapter } from "../integrations/fsm.js";
 import { SmsService } from "../integrations/sms.js";
 import { stopAndDeleteCallRecordings } from "../integrations/recordingConsent.js";
@@ -56,8 +57,9 @@ export function buildClientRuntime(params: {
         },
       }
     : config;
+  const calendarLive = liveCalendarWritesEnabled(config, Boolean(connection));
   const calendarOpts = {
-    dryRun: params.dryRun,
+    dryRun: calendarLive ? false : params.dryRun,
     clientId: params.client.id,
     getAccessToken: () =>
       resolveCalendarAccessToken({ store: params.store, clientId: params.client.id }),

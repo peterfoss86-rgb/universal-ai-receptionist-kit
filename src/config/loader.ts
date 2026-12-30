@@ -163,6 +163,8 @@ const CompanyConfigSchema = z.object({
         .optional(),
       ownerEmail: z.string().optional(),
       ringFirstEnabled: z.boolean().optional(),
+      callMode: z.enum(["ai_first", "overflow"]).optional(),
+      liveCalendarWrites: z.boolean().optional(),
       ringFirstNumber: z.string().optional(),
       ringFirstSeconds: z.number().int().min(5).max(60).optional(),
       ringTone: z.string().optional(),

@@ -15,16 +15,25 @@ function escapeXml(str: string): string {
  * Builds the upfront greeting with UK GDPR + AI + recording disclosure.
  * Kept short (~18-22 words) so it completes in under 6 seconds.
  */
+function personaliseGreeting(greeting: string, callerName: string): string {
+  const name = callerName.trim();
+  if (!name) return greeting;
+  if (new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "i").test(greeting)) {
+    return greeting;
+  }
+  if (/^(hi|hello|hey)\b/i.test(greeting)) {
+    return greeting.replace(/^(hi|hello|hey)\b[,!]?\s*/i, `Hi ${name}, `);
+  }
+  return `Hi ${name}, ${greeting}`;
+}
+
 export function buildGreetingText(config: ResolvedConfig, returningCallerName?: string): string {
   const baseGreeting = renderTemplate(config.greetingTemplate, {
     companyName: config.companyName,
     ownerName: config.ownerName,
   });
-  if (returningCallerName) {
-    const returning = `Hi ${returningCallerName}, you're through to ${config.companyName}'s AI receptionist, and this call is recorded. How can I help today?`;
-    return applyRecordingNotice(config, returning);
-  }
-  return applyRecordingNotice(config, baseGreeting);
+  const greeting = returningCallerName ? personaliseGreeting(baseGreeting, returningCallerName) : baseGreeting;
+  return applyRecordingNotice(config, greeting);
 }
 
 /**

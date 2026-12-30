@@ -299,6 +299,16 @@ export interface ClientExtras {
   ownerEmail?: string;
   /** Ring the business first: dial the owner/staff phone before the AI answers. Off by default. */
   ringFirstEnabled?: boolean;
+  /**
+   * Per-client call routing. `ai_first` skips the legacy owner overflow ring.
+   * Unset keeps the current default overflow behaviour.
+   */
+  callMode?: "ai_first" | "overflow";
+  /**
+   * Write real Google/Outlook events when a calendar is OAuth-connected.
+   * Defaults to true when connected, even if global DRY_RUN is on.
+   */
+  liveCalendarWrites?: boolean;
   /** Phone rung first (defaults to the transfer number, then the owner mobile). */
   ringFirstNumber?: string;
   /** Seconds to ring before the AI takes over (5-60, default 20). */
@@ -331,6 +341,41 @@ export interface OAuthPendingState {
   clientId: string;
   provider: "google" | "outlook";
   createdAt: string;
+  /** When set, the calendar connect was started from a customer self-setup invite. */
+  selfSetupToken?: string;
+}
+
+export type ProductTier = "text_back" | "ai_receptionist";
+
+export type OnboardingStatus = "draft" | "live";
+
+export type ClientReviewStatus = "awaiting_review";
+
+export interface WizardProgress {
+  companyName?: string;
+  preset?: string;
+  ownerName?: string;
+  ownerMobile?: string;
+  transferNumber?: string;
+  ownerEmail?: string;
+  openingHours?: BusinessHoursWindow | string;
+  greeting?: string;
+  services?: Array<{ name?: string; price?: number | string; durationMinutes?: number }>;
+  ringFirstSeconds?: number;
+  twilioNumber?: string;
+  productTier?: ProductTier;
+}
+
+export interface SelfSetupInvite {
+  id: string;
+  token: string;
+  clientId: string;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  submittedAt?: string;
+  sentToPhone?: string;
+  sentToEmail?: string;
 }
 
 export interface ClientSecretBag {
@@ -362,8 +407,6 @@ export interface IntegrationDryRunLog {
   createdAt: string;
 }
 
-export type ProductTier = "text_back" | "ai_receptionist";
-
 export interface ClientProfile {
   id: string;
   /** Dedicated UK Twilio number in E.164, if this client has gone live on their own line */
@@ -383,6 +426,15 @@ export interface ClientProfile {
     setupLinkSentAt?: string;
     setupToken?: string;
   };
+  /**
+   * Wizard / self-setup clients start as draft. Missing means live so existing
+   * stored clients keep answering as they do today.
+   */
+  onboardingStatus?: OnboardingStatus;
+  /** Set when a customer submits self-setup and Peter still needs to review. */
+  reviewStatus?: ClientReviewStatus;
+  wizardProgress?: WizardProgress;
+  wentLiveAt?: string;
   /** Monthly receptionist fee used in the ROI card. Defaults to £149. */
   monthlyFeeGbp?: number;
   /** Fallback average job value when services have no prices. Defaults to £180. */
