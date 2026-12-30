@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { renderTemplate } from "../config/loader.js";
+import { clientExtras } from "../clients/extras.js";
 import type { CallRecord, ResolvedConfig, SmsLogEntry } from "../types/index.js";
 
 export interface SmsServiceOptions {
@@ -70,25 +71,27 @@ export class SmsService {
       return suppressed;
     }
 
-    if (!this.dryRun && this.accountSid && this.authToken) {
-      const url = `https://api.twilio.com/2010-04-01/Accounts/${this.accountSid}/Messages.json`;
-      const form = new URLSearchParams({
-        To: params.to,
-        From: this.config.twilioNumber,
-        Body: params.body,
-      });
-      const auth = Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64");
-      const res = await fetch(url, {
-        method: "POST",
-        headers: {
-          Authorization: `Basic ${auth}`,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: form.toString(),
-      });
-      if (!res.ok) {
-        throw new Error(`Twilio SMS API failed: HTTP ${res.status}`);
+    const extras = clientExtras(this.config);
+    const whatsappSender = extras.whatsappSender?.trim();
+    const tryWhatsApp = extras.whatsappEnabled === true && Boolean(whatsappSender);
+    let channel: "sms" | "whatsapp" = "sms";
+    let from = this.config.twilioNumber;
+
+    if (this.dryRun) {
+      if (tryWhatsApp) {
+        channel = "whatsapp";
+        from = whatsappSender!.startsWith("whatsapp:") ? whatsappSender! : `whatsapp:${whatsappSender}`;
+        console.info(`[dry-run] whatsapp: would send ${params.purpose} to ${params.to} from ${from}`);
       }
+    } else if (this.accountSid && this.authToken) {
+      const sent = await this.deliverTwilioMessage({
+        to: params.to,
+        body: params.body,
+        tryWhatsApp,
+        whatsappSender,
+      });
+      channel = sent.channel;
+      from = sent.from;
     }
 
     this.onSpendGbp?.(this.config.spendCap.estimatedCostPerSmsGbp);
@@ -96,14 +99,61 @@ export class SmsService {
     const entry: SmsLogEntry = {
       id,
       to: params.to,
-      from: this.config.twilioNumber,
+      from,
       body: params.body,
       purpose: params.purpose,
       sentAt: new Date(nowMs).toISOString(),
       dryRun: this.dryRun,
+      channel,
     };
     this.sentLog.push(entry);
     return entry;
+  }
+
+  private async deliverTwilioMessage(params: {
+    to: string;
+    body: string;
+    tryWhatsApp: boolean;
+    whatsappSender?: string;
+  }): Promise<{ channel: "sms" | "whatsapp"; from: string }> {
+    const url = `https://api.twilio.com/2010-04-01/Accounts/${this.accountSid}/Messages.json`;
+    const auth = Buffer.from(`${this.accountSid}:${this.authToken}`).toString("base64");
+
+    const post = async (to: string, from: string) => {
+      const form = new URLSearchParams({ To: to, From: from, Body: params.body });
+      return fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: form.toString(),
+      });
+    };
+
+    if (params.tryWhatsApp && params.whatsappSender) {
+      const from = params.whatsappSender.startsWith("whatsapp:")
+        ? params.whatsappSender
+        : `whatsapp:${params.whatsappSender}`;
+      const to = params.to.startsWith("whatsapp:") ? params.to : `whatsapp:${params.to}`;
+      try {
+        const res = await post(to, from);
+        if (res.ok) return { channel: "whatsapp", from };
+        console.warn(`[whatsapp] HTTP ${res.status}; falling back to SMS`);
+      } catch (err) {
+        console.warn(`[whatsapp] send failed; falling back to SMS: ${err instanceof Error ? err.message : "unknown"}`);
+      }
+    }
+
+    try {
+      const res = await post(params.to, this.config.twilioNumber);
+      if (!res.ok) {
+        console.warn(`[sms] Twilio SMS API failed: HTTP ${res.status}`);
+      }
+    } catch (err) {
+      console.warn(`[sms] send failed: ${err instanceof Error ? err.message : "unknown"}`);
+    }
+    return { channel: "sms", from: this.config.twilioNumber };
   }
 
   async sendBookingConfirmation(params: {

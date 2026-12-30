@@ -254,19 +254,115 @@ export class UniversalWebhookAdapter implements FsmAdapter {
   }
 }
 
+/**
+ * Powered Now scaffold. Live API stays unused until a per-client key is supplied.
+ */
+export class PoweredNowAdapter implements FsmAdapter {
+  public readonly provider = "powerednow";
+  public readonly sentPayloads: Record<string, unknown>[] = [];
+  private readonly apiKey?: string;
+  private readonly dryRun: boolean;
+
+  constructor(_config: ResolvedConfig, opts: { apiKey?: string; dryRun?: boolean } = {}) {
+    this.apiKey = opts.apiKey ?? process.env.POWEREDNOW_API_KEY;
+    this.dryRun = opts.dryRun ?? !this.apiKey;
+  }
+
+  async syncCallJobCard(record: CallRecord): Promise<FsmDispatchResult> {
+    const payload: Record<string, unknown> = {
+      event: "ai_receptionist.job_card",
+      customer_name: record.callerName ?? "Unknown",
+      customer_phone: record.callerPhone,
+      job_title: record.serviceRequested ?? "Inbound enquiry",
+      notes: record.extractedFields.issue ?? record.extractedFields.details ?? "",
+      booked: record.booked,
+      bookingId: record.bookingId,
+      postcode: record.postcode,
+    };
+    this.sentPayloads.push(payload);
+    if (this.dryRun || !this.apiKey) {
+      return {
+        ok: true,
+        provider: this.provider,
+        dryRun: true,
+        externalId: `pn_dry_${record.callSid.slice(0, 8)}`,
+        payload,
+        notes: "Powered Now dry-run — add a per-client API key to go live",
+      };
+    }
+    try {
+      const res = await fetch("https://api.powerednow.com/v1/jobs", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      return {
+        ok: res.ok,
+        provider: this.provider,
+        dryRun: false,
+        payload,
+        notes: res.ok ? "Synced to Powered Now" : `Powered Now HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        provider: this.provider,
+        dryRun: false,
+        payload,
+        notes: err instanceof Error ? err.message : "Powered Now request failed",
+      };
+    }
+  }
+}
+
+export class SafeFsmAdapter implements FsmAdapter {
+  public readonly provider: string;
+  constructor(private readonly inner: FsmAdapter) {
+    this.provider = inner.provider;
+  }
+  async syncCallJobCard(record: CallRecord): Promise<FsmDispatchResult> {
+    try {
+      return await this.inner.syncCallJobCard(record);
+    } catch (err) {
+      return {
+        ok: false,
+        provider: this.provider,
+        dryRun: true,
+        payload: { callSid: record.callSid },
+        notes: err instanceof Error ? err.message : "FSM sync failed",
+      };
+    }
+  }
+}
+
 export function createFsmAdapter(
   config: ResolvedConfig,
-  opts: { dryRun?: boolean } = {}
+  opts: { dryRun?: boolean; apiKey?: string; accessToken?: string } = {}
 ): FsmAdapter {
+  let inner: FsmAdapter;
   switch (config.fsm.provider) {
     case "servicem8":
-      return new ServiceM8Adapter(config, opts);
+      inner = new ServiceM8Adapter(config, opts);
+      break;
     case "jobber":
-      return new JobberAdapter(config, opts);
+      inner = new JobberAdapter(config, opts);
+      break;
     case "tradify":
-      return new TradifyHonestAdapter(config, opts);
+      inner = new TradifyHonestAdapter(config, opts);
+      break;
+    case "powerednow":
+      inner = new PoweredNowAdapter(config, opts);
+      break;
+    case "none":
+      inner = new UniversalWebhookAdapter({ ...config, fsm: { ...config.fsm, webhookUrl: undefined } }, { dryRun: true });
+      break;
     case "webhook":
     default:
-      return new UniversalWebhookAdapter(config, opts);
+      inner = new UniversalWebhookAdapter(config, opts);
+      break;
   }
+  return new SafeFsmAdapter(inner);
 }

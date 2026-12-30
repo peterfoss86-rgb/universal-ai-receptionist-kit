@@ -22,7 +22,14 @@ import type {
   CallRecord,
   ResolvedConfig,
   ServiceOffering,
+  SupportedLanguageCode,
 } from "../types/index.js";
+import { clientExtras, callerDeclinedRecording, recordingEnabled } from "../clients/extras.js";
+import { answerFromFaq } from "./faq.js";
+import { mannersReply, normaliseUkSlang, offTopicReply, stripEndearments, unknownBusinessFactReply } from "./manners.js";
+import { detectCallerLanguage } from "./language.js";
+import { dispatchJobWebhook } from "../integrations/jobWebhook.js";
+import { matchStaffDiary } from "../clients/staffDiaries.js";
 
 export interface TurnOutcome {
   spokenText: string;
@@ -30,6 +37,7 @@ export interface TurnOutcome {
   triggerWarmTransfer?: boolean;
   handoffData?: Record<string, unknown>;
   latencyMs: number;
+  languageSwitch?: SupportedLanguageCode;
 }
 
 export interface CallSession {
@@ -47,6 +55,9 @@ export interface CallSession {
   postcodeAttempts: number;
   postcodeSmsFallbackSent: boolean;
   callbackConfirmed: boolean;
+  /** Consecutive turns the AI could not understand the caller. */
+  notUnderstoodCount?: number;
+  handoverAttempted?: boolean;
 }
 
 const NON_NAME_WORDS = new Set([
@@ -657,6 +668,7 @@ export class ConversationOrchestrator {
   private readonly sms: SmsService;
   private readonly store: ReceptionistStore;
   private readonly claudeClient?: ClaudeConversationClient;
+  private readonly onRecordingDeclined?: (callSid: string) => Promise<void>;
 
   constructor(deps: {
     config: ResolvedConfig;
@@ -665,6 +677,7 @@ export class ConversationOrchestrator {
     sms: SmsService;
     store: ReceptionistStore;
     claudeClient?: ClaudeConversationClient;
+    onRecordingDeclined?: (callSid: string) => Promise<void>;
   }) {
     this.config = deps.config;
     this.calendar = deps.calendar;
@@ -672,6 +685,7 @@ export class ConversationOrchestrator {
     this.sms = deps.sms;
     this.store = deps.store;
     this.claudeClient = deps.claudeClient ?? createDefaultClaudeClient();
+    this.onRecordingDeclined = deps.onRecordingDeclined;
   }
 
   createSession(params: {
@@ -687,6 +701,27 @@ export class ConversationOrchestrator {
       params.callerPhone,
       params.clientId
     );
+    const resumed = this.store.getCall(params.callSid);
+    if (resumed && (resumed.handoverState === "returned" || resumed.handoverState === "dialing")) {
+      // Caller came back to the AI after a human handover was not answered: keep their details.
+      return {
+        callSid: params.callSid,
+        callerPhone: params.callerPhone,
+        operatingMode: params.operatingMode,
+        startedAtMs: nowMs,
+        returningCaller,
+        record: resumed,
+        lastInterrupted: false,
+        safetyBlocked: false,
+        warmTransferRequested: true,
+        outOfHoursQuiet: params.operatingMode === "out_of_hours",
+        lastAskedField: null,
+        postcodeAttempts: 0,
+        postcodeSmsFallbackSent: false,
+        callbackConfirmed: false,
+        handoverAttempted: true,
+      };
+    }
 
     const record: CallRecord = {
       callSid: params.callSid,
@@ -729,6 +764,46 @@ export class ConversationOrchestrator {
       postcodeSmsFallbackSent: false,
       callbackConfirmed: false,
     };
+  }
+
+  /** Text the caller after a silent call ends, unless texts are suppressed. */
+  async sendSilenceFollowUp(session: CallSession): Promise<void> {
+    const sent = await this.sms.sendSms({
+      to: session.callerPhone,
+      body: `${this.config.companyName}: Sorry we couldn't hear you on your call. Reply to this text or call us back and we'll be happy to help.`,
+      purpose: "caller_callback",
+    });
+    session.record.smsSentIds = [...(session.record.smsSentIds ?? []), sent.id];
+    this.store.upsertCall(session.record);
+  }
+
+  persistSessionRecord(session: CallSession): void {
+    this.store.upsertCall(session.record);
+  }
+
+  /** Queue the caller for a priority callback after a handover nobody answered. */
+  async queueHandoverCallback(session: CallSession): Promise<void> {
+    const record = session.record;
+    this.store.upsertCallback({
+      id: `cb_${session.callSid}`,
+      clientId: record.clientId ?? "default",
+      callSid: session.callSid,
+      callerPhone: session.callerPhone,
+      callerName: record.callerName,
+      reason: `Priority callback: nobody answered the transfer (${record.handoverReason ?? "handover"})`,
+      status: "queued",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    const summary = record.handoverSummary ? ` ${record.handoverSummary}` : "";
+    const sent = await this.sms.sendSms({
+      to: this.config.ownerMobile,
+      body: `[PRIORITY CALLBACK] Nobody answered the transfer for ${session.callerPhone}.${summary} Please ring them back shortly.`,
+      purpose: "owner_alert",
+    });
+    record.smsSentIds = [...(record.smsSentIds ?? []), sent.id];
+    record.priorityEscalation = true;
+    this.store.upsertCall(record);
   }
 
   private applyCallerSentiment(
@@ -996,7 +1071,7 @@ export class ConversationOrchestrator {
     const targetDate = explicitDate ?? tomorrowYmd;
     const preference = opts.timePreference;
 
-    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration, session.record.staffName);
     if (slots.length === 0) {
       if (explicitDate) {
         const next = await this.findNextAvailableSlot(addDaysYmd(explicitDate, 1), duration, preference, 7);
@@ -1050,14 +1125,36 @@ export class ConversationOrchestrator {
       startIso: chosen.startIso,
       durationMinutes: duration,
       notes: session.record.extractedFields.issue ?? session.record.extractedFields.details,
+      staffName: session.record.staffName,
     });
 
     if (!booked.ok) return { booked: false };
 
     session.record.booked = true;
     session.record.bookingId = booked.booking.bookingId;
+    session.record.bookingStartIso = booked.booking.startIso;
+    session.record.bookingEndIso = booked.booking.endIso;
     session.record.serviceRequested = serviceName;
+    session.record.staffName = booked.booking.staffName ?? session.record.staffName;
     session.record.category = "Booked";
+    this.store.upsertBooking({ ...booked.booking, clientId: session.record.clientId });
+    await dispatchJobWebhook({
+      config: this.config,
+      record: session.record,
+      event: "booking",
+      dryRun: process.env.DRY_RUN !== "false",
+      onDryRun: (summary, payload) =>
+        this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+    }).catch(() => undefined);
+    const paymentUrl = clientExtras(this.config).stripePaymentLinkUrl;
+    if (paymentUrl) {
+      const paySms = await this.sms.sendSms({
+        to: session.callerPhone,
+        body: `${this.config.companyName}: If you would like to pay a deposit, use this secure link: ${paymentUrl}`,
+        purpose: "payment_link",
+      });
+      session.record.smsSentIds.push(paySms.id);
+    }
 
     const confirmSms = await this.sms.sendBookingConfirmation({
       callerPhone: session.callerPhone,
@@ -1114,7 +1211,7 @@ export class ConversationOrchestrator {
       session.record.extractedFields.preferredDate ??
       addDaysYmd(ymdFromUtcDate(new Date()), 1);
 
-    const slots = await this.calendar.listAvailableSlots(targetDate, duration);
+    const slots = await this.calendar.listAvailableSlots(targetDate, duration, session.record.staffName);
     if (slots.length === 0) {
       const next = await this.findNextAvailableSlot(addDaysYmd(targetDate, 1), duration, preference, 7);
       return {
@@ -1135,7 +1232,18 @@ export class ConversationOrchestrator {
 
     session.record.booked = true;
     session.record.bookingId = moved.booking.bookingId;
+    session.record.bookingStartIso = moved.booking.startIso;
+    session.record.bookingEndIso = moved.booking.endIso;
     session.record.category = "Booked";
+    this.store.upsertBooking({ ...moved.booking, clientId: session.record.clientId });
+    await dispatchJobWebhook({
+      config: this.config,
+      record: session.record,
+      event: "reschedule",
+      dryRun: process.env.DRY_RUN !== "false",
+      onDryRun: (summary, payload) =>
+        this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+    }).catch(() => undefined);
     session.record.extractedFields.preferredDate = targetDate;
     if (opts.preferredTime) {
       session.record.extractedFields.preferredTime = opts.preferredTime;
@@ -1182,16 +1290,58 @@ export class ConversationOrchestrator {
   }
 
   async handleCallerTurn(session: CallSession, utterance: string): Promise<TurnOutcome> {
+    const outcome = await this.handleCallerTurnInner(session, utterance);
+    // Professional language guard: never use terms of endearment or overly casual address.
+    const cleaned = stripEndearments(outcome.spokenText);
+    if (cleaned !== outcome.spokenText) {
+      outcome.spokenText = cleaned;
+      const last = session.record.transcript[session.record.transcript.length - 1];
+      if (last && last.speaker === "ai") {
+        last.text = cleaned;
+        this.store.upsertCall(session.record);
+      }
+    }
+    return outcome;
+  }
+
+  private async handleCallerTurnInner(session: CallSession, rawUtterance: string): Promise<TurnOutcome> {
     const t0 = performance.now();
+    const utterance = normaliseUkSlang(rawUtterance);
     const nowIso = new Date().toISOString();
 
     session.record.transcript.push({
       speaker: "caller",
-      text: utterance,
+      text: rawUtterance,
       timestamp: nowIso,
       interrupted: session.lastInterrupted || undefined,
     });
     session.lastInterrupted = false;
+
+    // Recording consent: if the caller objects, stop and discard the recording.
+    if (
+      recordingEnabled(this.config) &&
+      !session.record.recordingDeclined &&
+      callerDeclinedRecording(utterance)
+    ) {
+      session.record.recordingDeclined = true;
+      session.record.recordingUrl = undefined;
+      session.record.recordingSid = undefined;
+      this.store.upsertCall(session.record);
+      if (this.onRecordingDeclined) {
+        await this.onRecordingDeclined(session.callSid).catch(() => undefined);
+      }
+      const spokenText =
+        "No problem, I've stopped the recording and this call won't be kept as a recording. How can I help?";
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
 
     const priorContext = session.record.transcript
       .filter((t) => t.speaker === "caller")
@@ -1271,6 +1421,55 @@ export class ConversationOrchestrator {
       };
     }
 
+    const manners = mannersReply(rawUtterance, this.config.companyName) ?? (() => {
+      const off = offTopicReply(rawUtterance);
+      return off ? { spokenText: off, kind: "small_talk" as const } : undefined;
+    })();
+    if (manners) {
+      const spokenText = manners.spokenText;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return { spokenText, endCall: false, latencyMs };
+    }
+
+    const extras = clientExtras(this.config);
+    if (extras.multilingualEnabled && !session.record.detectedLanguage) {
+      session.record.detectedLanguage = detectCallerLanguage(
+        utterance,
+        extras.allowedLanguages ?? ["en-GB"]
+      );
+    }
+
+    const faqAnswer =
+      answerFromFaq(utterance, extras.faqKnowledge) ??
+      unknownBusinessFactReply(utterance);
+    if (faqAnswer && !/\b(?:book|slot|appointment|how much|price)\b/i.test(utterance)) {
+      const spokenText = faqAnswer;
+      const latencyMs = Math.round(performance.now() - t0);
+      session.record.transcript.push({
+        speaker: "ai",
+        text: spokenText,
+        timestamp: new Date().toISOString(),
+        latencyMs,
+      });
+      this.store.upsertCall(session.record);
+      return {
+        spokenText,
+        endCall: false,
+        latencyMs,
+        languageSwitch:
+          session.record.detectedLanguage && session.record.detectedLanguage !== "en-GB"
+            ? session.record.detectedLanguage
+            : undefined,
+      };
+    }
+
     // 2b. POST-BOOKING / POST-CALLBACK CLOSING / "ANYTHING ELSE?" HANDLING
     // Once a booking or callback exists, a closing phrase ends the call warmly
     // instead of looping back to the booking prompt, and "yes" asks what else they need.
@@ -1322,6 +1521,11 @@ export class ConversationOrchestrator {
     }
 
     const matchedService = this.matchService(utterance);
+    const matchedStaff = matchStaffDiary(utterance, this.config.extras?.staffDiaries);
+    if (matchedStaff) {
+      session.record.staffName = matchedStaff.name;
+      session.record.extractedFields.staffName = matchedStaff.name;
+    }
     if (matchedService) {
       session.record.serviceRequested = matchedService.name;
       session.record.extractedFields.service = matchedService.name;
@@ -1842,6 +2046,17 @@ export class ConversationOrchestrator {
       session.record.category = "Callback Needed";
       session.callbackConfirmed = true;
       session.lastAskedField = null;
+      this.store.upsertCallback({
+        id: `cb_${session.callSid}`,
+        clientId: session.record.clientId ?? "default",
+        callSid: session.callSid,
+        callerPhone: session.callerPhone,
+        callerName: session.record.callerName,
+        reason: session.record.extractedFields.issue ?? "Caller asked for a callback",
+        status: "queued",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
       const callbackSms = await this.sms.sendSms({
         to: session.callerPhone,
         body: `${this.config.companyName}: Thanks ${session.record.callerName}, we have your details and ${this.config.ownerName} will call you back shortly.`,
@@ -2009,6 +2224,14 @@ export class ConversationOrchestrator {
 
     if (!isSpamCall(session.record)) {
       session.record.ownerSummarySms = buildOwnerSummarySms(session.record, this.config);
+      session.record.callSummary =
+        session.record.callSummary ??
+        session.record.ownerSummarySms ??
+        session.record.transcript
+          .filter((turn) => turn.speaker !== "system")
+          .slice(-4)
+          .map((turn) => `${turn.speaker}: ${turn.text}`)
+          .join(" ");
     }
 
     const skipOwnerNotify =
@@ -2020,8 +2243,20 @@ export class ConversationOrchestrator {
         !session.record.priorityEscalation);
 
     if (!isSpamCall(session.record) && session.record.category !== "Out of Area") {
-      const fsmRes = await this.fsm.syncCallJobCard(session.record);
-      session.record.fsmSynced = fsmRes.ok;
+      try {
+        const fsmRes = await this.fsm.syncCallJobCard(session.record);
+        session.record.fsmSynced = fsmRes.ok;
+      } catch {
+        session.record.fsmSynced = false;
+      }
+      await dispatchJobWebhook({
+        config: this.config,
+        record: session.record,
+        event: "call_completed",
+        dryRun: process.env.DRY_RUN !== "false",
+        onDryRun: (summary, payload) =>
+          this.store.logIntegration({ clientId: session.record.clientId, kind: "webhook", summary, payload }),
+      }).catch(() => undefined);
     }
 
     if (!skipOwnerNotify) {

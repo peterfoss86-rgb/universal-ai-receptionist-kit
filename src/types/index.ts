@@ -182,10 +182,15 @@ export interface CompanyConfig {
     defaultSlotMinutes: number;
   };
   fsm: {
-    provider: "servicem8" | "jobber" | "tradify" | "webhook" | "none";
+    provider: "servicem8" | "jobber" | "tradify" | "powerednow" | "webhook" | "none";
     webhookUrl?: string;
     emailToEnquiryAddress?: string;
   };
+  /**
+   * Optional per-client extras. Every integration stays off until the owner
+   * turns it on in the dashboard. Secrets never live on this object.
+   */
+  extras?: ClientExtras;
   smsTemplates: SmsTemplatesConfig;
   smsRepeatGuardMinutes: number; // default 120 (2 hours)
   retention: {
@@ -250,6 +255,111 @@ export interface BookingRecord {
   endIso: string;
   notes?: string;
   status: "confirmed" | "rescheduled" | "cancelled";
+  /** Remote Google / Outlook event id when a live calendar write succeeded. */
+  externalEventId?: string;
+  staffName?: string;
+}
+
+export type SupportedLanguageCode =
+  | "en-GB"
+  | "cy-GB"
+  | "pl-PL"
+  | "ro-RO"
+  | "es-ES"
+  | "pa-IN"
+  | "ur-IN"
+  | "fr-FR";
+
+export interface ClientExtras {
+  whatsappEnabled?: boolean;
+  whatsappSender?: string;
+  recordingEnabled?: boolean;
+  recordingConsentLine?: string;
+  recordingRetentionDays?: number;
+  multilingualEnabled?: boolean;
+  allowedLanguages?: SupportedLanguageCode[];
+  faqKnowledge?: string;
+  afterHoursModeEnabled?: boolean;
+  afterHoursMessage?: string;
+  holidayDates?: string[];
+  stripePaymentLinkUrl?: string;
+  missedCallTextBackEnabled?: boolean;
+  reviewRequestMessage?: string;
+  jobWebhookEnabled?: boolean;
+  jobWebhookUrl?: string;
+  customScript?: string;
+  qualificationQuestions?: string[];
+  transferEnabled?: boolean;
+  transferNumber?: string;
+  onCallNumber?: string;
+  voicemailEnabled?: boolean;
+  reminderHoursBefore?: number;
+  reviewUrl?: string;
+  staffDiaries?: Array<{ name: string; calendarId?: string; transferNumber?: string }>;
+  ownerEmail?: string;
+  /** Ring the business first: dial the owner/staff phone before the AI answers. Off by default. */
+  ringFirstEnabled?: boolean;
+  /** Phone rung first (defaults to the transfer number, then the owner mobile). */
+  ringFirstNumber?: string;
+  /** Seconds to ring before the AI takes over (5-60, default 20). */
+  ringFirstSeconds?: number;
+  /** Ringtone callers hear while a <Dial> rings. Defaults to "uk". */
+  ringTone?: string;
+  /** Smart human handover (live transfer to a person). On unless switched off. */
+  humanHandoverEnabled?: boolean;
+  /** Human numbers tried in order (owner, staff, on-call). */
+  handoverNumbers?: string[];
+  /** Seconds to ring each human number (5-60, default 20). */
+  handoverTimeoutSeconds?: number;
+  /** Out of hours: transfer to the on-call number, or take a message. Default message. */
+  afterHoursHandover?: "on_call" | "message";
+}
+
+export interface CalendarConnection {
+  clientId: string;
+  provider: "google" | "outlook";
+  refreshToken: string;
+  accessToken?: string;
+  accessTokenExpiresAt?: string;
+  calendarId: string;
+  connectedAt: string;
+  accountEmail?: string;
+}
+
+export interface OAuthPendingState {
+  state: string;
+  clientId: string;
+  provider: "google" | "outlook";
+  createdAt: string;
+}
+
+export interface ClientSecretBag {
+  servicem8ApiKey?: string;
+  jobberAccessToken?: string;
+  poweredNowApiKey?: string;
+}
+
+export interface CallbackQueueItem {
+  id: string;
+  clientId: string;
+  callSid?: string;
+  callerPhone: string;
+  callerName?: string;
+  reason: string;
+  preferredTime?: string;
+  status: "queued" | "scheduled" | "done" | "cancelled";
+  scheduledFor?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IntegrationDryRunLog {
+  id: string;
+  clientId?: string;
+  kind: string;
+  summary: string;
+  payload?: Record<string, unknown>;
+  createdAt: string;
 }
 
 export type ProductTier = "text_back" | "ai_receptionist";
@@ -268,6 +378,11 @@ export interface ClientProfile {
   spamBlocklist?: string[];
   /** When false, skip blocklist and sales/robocall filtering. Defaults to true. */
   spamGuardEnabled?: boolean;
+  goLive?: {
+    forwardingConfirmed?: boolean;
+    setupLinkSentAt?: string;
+    setupToken?: string;
+  };
   /** Monthly receptionist fee used in the ROI card. Defaults to £149. */
   monthlyFeeGbp?: number;
   /** Fallback average job value when services have no prices. Defaults to £180. */
@@ -298,6 +413,21 @@ export interface CallRecord {
   bookingId?: string;
   unbookedReason?: string;
   recordingUrl?: string;
+  recordingSid?: string;
+  /** Caller asked not to be recorded; recording is stopped and discarded. */
+  recordingDeclined?: boolean;
+  /** Smart human handover state for this call. */
+  handoverState?: "dialing" | "connected" | "returned";
+  handoverReason?: string;
+  handoverSummary?: string;
+  handoverNumbersTried?: string[];
+  callSummary?: string;
+  detectedLanguage?: SupportedLanguageCode;
+  bookingStartIso?: string;
+  bookingEndIso?: string;
+  reminderSent?: boolean;
+  voicemailUrl?: string;
+  staffName?: string;
   transcript: TranscriptTurn[];
   smsSentIds: string[];
   fsmSynced: boolean;
@@ -321,10 +451,23 @@ export interface SmsLogEntry {
   to: string;
   from: string;
   body: string;
-  purpose: "caller_confirmation" | "caller_photo_link" | "caller_callback" | "owner_job_card" | "owner_alert" | "failover_missed_call" | "override_reply";
+  purpose:
+    | "caller_confirmation"
+    | "caller_photo_link"
+    | "caller_callback"
+    | "owner_job_card"
+    | "owner_alert"
+    | "failover_missed_call"
+    | "override_reply"
+    | "payment_link"
+    | "review_request"
+    | "missed_call_text_back"
+    | "setup_link"
+    | "appointment_reminder";
   sentAt: string;
   dryRun: boolean;
   suppressedByRepeatGuard?: boolean;
+  channel?: "sms" | "whatsapp";
 }
 
 export interface SpendStatus {

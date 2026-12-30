@@ -131,6 +131,81 @@ export const TRADE_PRESETS: TradePreset[] = [
     ],
   },
   {
+    id: "solicitor",
+    label: "Solicitor / Legal Practice",
+    industryPack: "legal-uk",
+    industryLabel: "Solicitor / Legal Practice",
+    openingHours: { days: WEEKDAYS, start: "09:00", end: "17:30" },
+    greeting:
+      "Hello, you're through to {{companyName}}, and this call is recorded. How can I help today?",
+    postcodeRequired: false,
+    services: [
+      { id: "consult", name: "Initial Consultation", durationMinutes: 30, fixedPriceGbp: 0, priceNote: "Confirmed by the firm" },
+      { id: "conveyancing", name: "Conveyancing Enquiry", durationMinutes: 20, fixedPriceGbp: 0, priceNote: "Quote on request" },
+      { id: "wills", name: "Wills & Probate", durationMinutes: 30, fixedPriceGbp: 0, priceNote: "Quote on request" },
+    ],
+  },
+  {
+    id: "estate-agent",
+    label: "Estate / Letting Agent",
+    industryPack: "estate-agent-uk",
+    industryLabel: "Estate / Letting Agent",
+    openingHours: { days: WEEKDAYS_SAT, start: "09:00", end: "18:00" },
+    greeting:
+      "Hello, you're through to {{companyName}}, and this call is recorded. How can I help today?",
+    postcodeRequired: false,
+    services: [
+      { id: "viewing", name: "Property Viewing", durationMinutes: 30, fixedPriceGbp: 0, priceNote: "Free to book" },
+      { id: "valuation", name: "Sales Valuation", durationMinutes: 45, fixedPriceGbp: 0, priceNote: "Free valuation" },
+      { id: "lettings", name: "Lettings Enquiry", durationMinutes: 20, fixedPriceGbp: 0, priceNote: "No charge" },
+    ],
+  },
+  {
+    id: "restaurant",
+    label: "Restaurant / Cafe",
+    industryPack: "general-business",
+    industryLabel: "Restaurant / Cafe",
+    openingHours: { days: [2, 3, 4, 5, 6, 0], start: "12:00", end: "22:00" },
+    greeting:
+      "Hello, you're through to {{companyName}}, and this call is recorded. How can I help today?",
+    postcodeRequired: false,
+    services: [
+      { id: "table", name: "Table Reservation", durationMinutes: 90, fixedPriceGbp: 0, priceNote: "No booking fee" },
+      { id: "takeaway", name: "Takeaway Collection", durationMinutes: 20, fixedPriceGbp: 0, priceNote: "Pay on collection" },
+      { id: "private-hire", name: "Private Hire Enquiry", durationMinutes: 30, fixedPriceGbp: 0, priceNote: "Quote on request" },
+    ],
+  },
+  {
+    id: "cleaner",
+    label: "Cleaning Company",
+    industryPack: "general-business",
+    industryLabel: "Cleaning Company",
+    openingHours: { days: WEEKDAYS_SAT, start: "08:00", end: "18:00" },
+    greeting:
+      "Hello, you're through to {{companyName}}, and this call is recorded. How can I help today?",
+    postcodeRequired: false,
+    services: [
+      { id: "regular-clean", name: "Regular Clean", durationMinutes: 120, fixedPriceGbp: 48 },
+      { id: "deep-clean", name: "Deep Clean", durationMinutes: 180, fixedPriceGbp: 140 },
+      { id: "end-of-tenancy", name: "End of Tenancy Clean", durationMinutes: 240, fixedPriceGbp: 195 },
+    ],
+  },
+  {
+    id: "clinic",
+    label: "Clinic / Therapy Practice",
+    industryPack: "general-business",
+    industryLabel: "Clinic / Therapy Practice",
+    openingHours: { days: WEEKDAYS, start: "08:30", end: "18:00" },
+    greeting:
+      "Hello, you're through to {{companyName}}, and this call is recorded. How can I help today?",
+    postcodeRequired: false,
+    services: [
+      { id: "consult", name: "New Patient Consultation", durationMinutes: 30, fixedPriceGbp: 55 },
+      { id: "follow-up", name: "Follow-up Appointment", durationMinutes: 20, fixedPriceGbp: 40 },
+      { id: "urgent", name: "Urgent Same-Day Appointment", durationMinutes: 20, fixedPriceGbp: 70, urgentEligible: true },
+    ],
+  },
+  {
     id: "general-shop",
     label: "General Local Shop",
     industryPack: "general-business",
@@ -152,13 +227,15 @@ export function findPreset(raw: unknown): TradePreset | undefined {
     .trim()
     .toLowerCase();
   if (!value) return undefined;
-  return TRADE_PRESETS.find(
+  const exact = TRADE_PRESETS.find(
     (preset) =>
       preset.id === value ||
       preset.label.toLowerCase() === value ||
-      preset.industryPack === value ||
       preset.industryLabel.toLowerCase() === value
   );
+  if (exact) return exact;
+  const packMatches = TRADE_PRESETS.filter((preset) => preset.industryPack === value);
+  return packMatches.length === 1 ? packMatches[0] : undefined;
 }
 
 export function defaultPreset(): TradePreset {

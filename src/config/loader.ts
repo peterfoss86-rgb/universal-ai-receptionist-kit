@@ -120,10 +120,58 @@ const CompanyConfigSchema = z.object({
     defaultSlotMinutes: z.number().int().positive(),
   }),
   fsm: z.object({
-    provider: z.enum(["servicem8", "jobber", "tradify", "webhook", "none"]),
+    provider: z.enum(["servicem8", "jobber", "tradify", "powerednow", "webhook", "none"]),
     webhookUrl: z.string().optional(),
     emailToEnquiryAddress: z.string().optional(),
   }),
+  extras: z
+    .object({
+      whatsappEnabled: z.boolean().optional(),
+      whatsappSender: z.string().optional(),
+      recordingEnabled: z.boolean().optional(),
+      recordingConsentLine: z.string().optional(),
+      recordingRetentionDays: z.number().int().positive().optional(),
+      multilingualEnabled: z.boolean().optional(),
+      allowedLanguages: z
+        .array(z.enum(["en-GB", "cy-GB", "pl-PL", "ro-RO", "es-ES", "pa-IN", "ur-IN", "fr-FR"]))
+        .optional(),
+      faqKnowledge: z.string().optional(),
+      afterHoursModeEnabled: z.boolean().optional(),
+      afterHoursMessage: z.string().optional(),
+      holidayDates: z.array(z.string()).optional(),
+      stripePaymentLinkUrl: z.string().optional(),
+      missedCallTextBackEnabled: z.boolean().optional(),
+      reviewRequestMessage: z.string().optional(),
+      jobWebhookEnabled: z.boolean().optional(),
+      jobWebhookUrl: z.string().optional(),
+      customScript: z.string().optional(),
+      qualificationQuestions: z.array(z.string()).optional(),
+      transferEnabled: z.boolean().optional(),
+      transferNumber: z.string().optional(),
+      onCallNumber: z.string().optional(),
+      voicemailEnabled: z.boolean().optional(),
+      reminderHoursBefore: z.number().int().positive().optional(),
+      reviewUrl: z.string().optional(),
+      staffDiaries: z
+        .array(
+          z.object({
+            name: z.string(),
+            calendarId: z.string().optional(),
+            transferNumber: z.string().optional(),
+          })
+        )
+        .optional(),
+      ownerEmail: z.string().optional(),
+      ringFirstEnabled: z.boolean().optional(),
+      ringFirstNumber: z.string().optional(),
+      ringFirstSeconds: z.number().int().min(5).max(60).optional(),
+      ringTone: z.string().optional(),
+      humanHandoverEnabled: z.boolean().optional(),
+      handoverNumbers: z.array(z.string()).optional(),
+      handoverTimeoutSeconds: z.number().int().min(5).max(60).optional(),
+      afterHoursHandover: z.enum(["on_call", "message"]).optional(),
+    })
+    .optional(),
   smsTemplates: z.object({
     bookingConfirmed: z.string(),
     photoUploadInvite: z.string(),
